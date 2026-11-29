@@ -1125,7 +1125,7 @@ impl Engine<'_, '_, '_> {
             return Ok(Err("inscription does not assemble: the content does not match its own hash".into()));
         }
         // number = MAX(number) + 1 over the whole table (as the existing arcade), from 0.
-        let number = match self.l.w.last_with_prefix(BY_NUMBER, &k(self.c).done())? {
+        let number = match self.l.w().last_with_prefix(BY_NUMBER, &k(self.c).done())? {
             Some((key, _)) => be_u64(&key, key.len() - 8) + 1,
             None => 0,
         };

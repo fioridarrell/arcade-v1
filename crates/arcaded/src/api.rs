@@ -1371,6 +1371,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             Ok(st)
         }
         "chains.drives" => Ok(crate::chaindrive::drives(node)),
+        "chains.probe" => crate::initauto::probe_answer(node, &s("drive").unwrap_or_default(), req["fresh"] == true),
         "chains.move" => crate::chaindrive::start(&node.self_arc(), &s("key").ok_or("key required")?, &s("drive").unwrap_or_else(|| "home".into())),
         "arc.status" => crate::arcsvc::status(node),
         "tx.status" => crate::receipts::status(node, req),
@@ -1496,8 +1497,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let key = s("key").ok_or("key required")?;
             let mode = s("mode").unwrap_or_else(|| "full".into());
             // init: headers agreed by several sources, blocks stored only, then built in bulk
-            // (crate::initsync, docs/INITSYNC.md). Remembered until the install starts. Not said:
-            // init wherever the chain allows it (crate::initsync::choose); false: a plain install.
+            // (crate::initsync, docs/INITSYNC.md). Remembered until the install starts. Not said: picked
+            // for the drive and chain (crate::initsync::choose, crate::initauto); false: a plain install.
             // core_dir: the operator already runs this chain's Core on this computer; its folder
             // is read in place when the install starts (crate::coreboot::request_dir), not init.
             let core_dir = s("core_dir").filter(|d| !d.trim().is_empty());
@@ -1521,7 +1522,12 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             if asked == Some(true) && param.is_none() {
                 return Err(format!("{key}: no such chain"));
             }
-            let (init, why_not) = crate::initsync::choose(asked, fresh, allowed, crate::initsync::default_on()).map_err(|e| format!("{canon}: {e}"))?;
+            // Not said: picked from a quick probe of the drive it goes on, its size and the
+            // memory (crate::initauto; ARCADE_INIT_AUTO=0: init wherever the chain allows it).
+            let drive = s("drive").unwrap_or_default();
+            let auto = |a: &Result<(), String>| param.filter(|_| a.is_ok()).and_then(|p| crate::initauto::auto(node, p, &mode, &drive, true));
+            let choice = crate::initsync::choose(asked, fresh, allowed, crate::initsync::default_on(), auto).map_err(|e| format!("{canon}: {e}"))?;
+            let (init, why_not) = (choice.init, choice.why_not.clone());
             if fresh && !own_install {
                 // Also turns off init (or a Core folder) asked for earlier, when this add says otherwise.
                 crate::coreboot::request_dir(node, &canon, core_dir.as_deref())?;
@@ -1541,6 +1547,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 if fresh && !own_install {
                     if let Some(o) = v.as_object_mut() {
                         o.insert("init_install".into(), json!(init));
+                        if let Some(d) = &choice.auto {
+                            o.insert("init_auto".into(), d.detail.clone());
+                        }
                         if let Some(d) = &core_dir {
                             o.insert("core_dir".into(), json!(d));
                         }
@@ -1569,6 +1578,11 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "chains.pause" => crate::chains::pause_by_hand(node, &s("key").ok_or("key required")?, true),
         "chains.resume" => crate::chains::pause_by_hand(node, &s("key").ok_or("key required")?, false),
         "chains.index_add" => crate::chains::add_index(&node.self_arc(), &s("key").ok_or("key required")?, &s("index").ok_or("index required")?),
+        "chains.index_init" => {
+            let key = s("key").ok_or("key required")?;
+            let p = arcade_chain::params::by_key(&key).ok_or_else(|| format!("unknown chain {key}"))?;
+            crate::ixinitsvc::by_hand(node, p, &s("index").ok_or("index required")?)
+        }
         "chains.index_remove" => crate::chains::remove_index(&node.self_arc(), &s("key").ok_or("key required")?, &s("index").ok_or("index required")?),
         "chains.remove" => crate::chains::remove(&node.self_arc(), &s("key").ok_or("key required")?),
         // Core-data copies (crate::coreboot)

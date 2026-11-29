@@ -1415,9 +1415,20 @@ pub fn installed_ready(node: &Node, p: &ChainParams) -> bool {
     let best = node.chain.best_header(c).ok().flatten().and_then(|h| node.chain.header(c, &h).ok().flatten()).map(|r| r.height).unwrap_or(0);
     let told = run.peer_tip.load(Ordering::Relaxed);
     let lent = node.offers_for(p.key).iter().map(|o| o.3 as u32).max().unwrap_or(0);
-    let top = best.max(told).max(lent);
+    let top = ready_top(best, told, lent);
     let addresses_ready = !node.chain.addresses_on(c).unwrap_or(true) || !node.chain.addresses_pending(c).unwrap_or(true);
     tip > 0 && tip + 10 >= top && addresses_ready
+}
+
+/// The height an installed chain must be near to count as caught up: its best header (checked by
+/// proof of work), a lender's offer, and what P2P peers say in their version message. A peer's
+/// word costs nothing and `peer_tip` keeps the highest one until a restart, so once there are
+/// headers it counts only as far as the best header: one peer claiming a height 6,000 blocks past
+/// the real tip (seen on Bitcoin 2026-11-23) kept the chain "installing" for good, which held the
+/// install queue and made the chain's own copy look unready. Before any header, the word stands.
+fn ready_top(best: u32, told: u32, lent: u32) -> u32 {
+    let told = if best > 0 { told.min(best) } else { told };
+    best.max(told).max(lent)
 }
 
 /// How far the home chain is behind the best height anyone tells us (headers, arcades on the
@@ -3200,6 +3211,20 @@ fn scan_any(node: &Node, p: &'static ChainParams, addrs: &[String], keep_zero: b
 
 #[cfg(test)]
 mod tests {
+    use super::ready_top;
+
+    #[test]
+    fn a_peers_word_counts_only_as_far_as_the_headers() {
+        // A lying peer (983,224) with headers to 977,200: the headers decide.
+        assert_eq!(ready_top(977_200, 983_224, 0), 977_200);
+        // A lender's offer still counts in full.
+        assert_eq!(ready_top(977_200, 983_224, 977_205), 977_205);
+        // A peer behind the headers changes nothing.
+        assert_eq!(ready_top(977_200, 977_100, 0), 977_200);
+        // No headers yet: the peer's word is all there is.
+        assert_eq!(ready_top(0, 500_000, 0), 500_000);
+    }
+
     /// Borrowed = installed, batch 7: the spender of one output, as explorer.tx answers name it (each once; another
     /// output's spender, or an answer without one, names none).
     #[test]

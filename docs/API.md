@@ -361,8 +361,8 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | `chains.status` | `/api/v1/chains/status` | public | key | One chain's staged progress. `recovered_at_start` is `{from, to}` when this start wound the tip back (the last stop left without writing the coin caches, exit code 3), else null. |
 | `chains.offers` | `/api/v1/chains/offers` | public | — | Chains other arcades offer over the mesh. |
 | `chains.sizes` | `/api/v1/chains/sizes` | admin | — | Measure this arcade's disk use per chain now. |
-| `chains.add` | `/api/v1/chains/add` | admin | key, mode?, with? | Install a chain (mode full, shared or chain; with = indexes). |
-| `chains.queue` | `/api/v1/chains/queue` | public | — | Chains waiting in the queue, next first (position, key, name, mode, with; resume = a chain paused by chains.start_now that continues at its turn), the chain being installed now that they wait behind, the hidden chains, and plan_done (whether the startup chooser was answered). |
+| `chains.add` | `/api/v1/chains/add` | admin | key, mode?, with? | Install a chain (mode full, shared or chain; with = indexes). While another chain installs, or others wait their turn, it answers `{queued, key, position, behind, blocked_by}`; `blocked_by` is `{key, name, reason, why, blocks_behind?}` with reason `installing`, `arcade_catching_up` or `home_syncing`, or `{reason: "queue", ahead}` / `{reason: "queue_held"}`. |
+| `chains.queue` | `/api/v1/chains/queue` | public | — | Chains waiting in the queue, next first (position, key, name, mode, with; resume = a chain paused by chains.start_now that continues at its turn), the chain being installed now that they wait behind (`blocked_by`, as in chains.add, while any wait), the hidden chains, and plan_done (whether the startup chooser was answered). |
 | `chains.unqueue` | `/api/v1/chains/unqueue` | admin | key | Take a chain out of the install queue. |
 | `chains.queue_first` | `/api/v1/chains/queue_first` | admin | key | Move a queued chain to the front of the queue: it is next. |
 | `chains.start_now` | `/api/v1/chains/start_now` | admin | key | Start a queued chain now: the chain being installed is paused and goes back into the queue right after it (a resume entry). Refused while Pepecoin testnet or the ARCADE chain is catching up. |
@@ -372,6 +372,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | `chains.resume` | `/api/v1/chains/resume` | admin | key | Resume a chain (by hand: a resume entry for it leaves the queue). |
 | `chains.index_add` | `/api/v1/chains/index_add` | admin | key, index | Add an index to a chain. |
 | `chains.index_remove` | `/api/v1/chains/index_remove` | admin | key, index | Remove an index from a chain. |
+| `chains.index_init` | `/api/v1/chains/index_init` | admin | key, index | Build an index of a chain in bulk from its stored blocks now (docs/INDEXINIT.md; index = ord, with its names, maps and tokens), however near the tip it is. |
 | `chains.remove` | `/api/v1/chains/remove` | admin | key | Remove a chain and its data. |
 | `chains.copy_status` | `/api/v1/chains/copy_status` | public | key? | Core-data copies (cb) linked arcades offer for installed chains, the fetch and import in progress, and whether a chain's coin set is trusted from a copy or verified. |
 | `chains.copy_start` | `/api/v1/chains/copy_start` | admin | key, what? | Bootstrap a chain from the best copy offered: what = coins (the coin set; missing blocks are fetched from the network and stored, default) or all (the copy's blocks too). |

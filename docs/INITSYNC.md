@@ -1,22 +1,78 @@
 # Init installs: store first, build in bulk
 
-Status: **built on `team/init-sync`, every chain with a checkpoint on `team/all-chains`; the default where the chain allows it on `team/init-default` (2026-11-23). Not yet run to the end against Bitcoin or Dogecoin mainnet.** 2026-11-22.
+*New to this? Start with the readable guide: [INITSWARM.md](INITSWARM.md).*
+
+Status: **built on `team/init-sync`, every chain with a checkpoint on `team/all-chains`; the default where the chain allows it on `team/init-default` (2026-11-23); picked automatically per drive and chain on `team/init-auto` (2026-11-25). Not yet run to the end against Bitcoin or Dogecoin mainnet.** 2026-11-22.
 
 ```
-arcade chain add btc                   # init where the chain allows it (the default)
+arcade chain add btc                   # the default: init where the chain allows it, plain on a slow disk for a big chain
+arcade chain probe                     # what the default reads: this arcade's drive (spins? random reads/s)
 arcade chain add btc --init            # init or a refusal with the reason
 arcade chain add btc --no-init         # a plain install: blocks connected one after the other
-{"cmd": "chains.add", "key": "btc"}                 # API: init where allowed
+{"cmd": "chains.add", "key": "btc"}                 # API: the default (init_auto says why)
 {"cmd": "chains.add", "key": "btc", "init": true}   # API: init or refuse
 {"cmd": "chains.add", "key": "btc", "init": false}  # API: plain
 ```
 
 **The default.** A new install that doesn't say (chains.add with no `init`, the app's Install
-button, the startup chooser's queue) is an init install when `check` allows the chain and mode
-(the table below; mode full or chain), and a plain one otherwise. chains.add's answer says which:
-`init_install` true or false, and `init_why_not` with the reason when the default couldn't use it.
-An installed chain, the home chain and the ARCADE chain keep their own installs. An operator turns
-the default off with `ARCADE_INIT_DEFAULT=0` in arcaded's environment.
+button, the startup chooser's queue) is picked automatically (crate::initauto): init when `check`
+allows the chain and mode (the table below; mode full or chain), **except** plain where init's build
+would be mostly random reads on a slow disk. A plain one where `check` refuses. chains.add's answer
+says which: `init_install` true or false, `init_why_not` with the reason when the default is plain,
+and `init_auto` with what the choice was made from. An installed chain, the home chain and the
+ARCADE chain keep their own installs. Asked for explicitly (`init: true` or `false`, `--init`,
+`--no-init`) the choice is the caller's, as before. `ARCADE_INIT_DEFAULT=0` in arcaded's
+environment turns the default off (always plain); `ARCADE_INIT_AUTO=0` keeps init the default but
+turns the automatic choice off (init wherever `check` allows it, as before 2026-11-25).
+
+How the automatic choice is made (provisional, 2026-11-25; retuned as A/B results come in: the
+constants and the rule table are in `crates/arcaded/src/initauto.rs`):
+
+- **The drive probe** (crate::diskprobe, `chains.probe`, CLI `arcade chain probe [mount|home]`):
+  for the drive the chain goes on, Linux's `/sys/block/<disk>/queue/rotational` (a partition
+  resolved to its disk; LVM, LUKS and RAID to the disks under them, spinning if any spins; a loop
+  device to the disk its file is on; btrfs through its mount's source; not trusted on a virtual
+  machine, where virtio disks often say "spinning" on SSD storage), plus a short timed test: a temp
+  file of at most 64 MB written and synced in the chain's folder (or the nearest folder above it),
+  then 4 KiB reads at random places, one at a time, for at most 1 s, with the page cache bypassed
+  (O_DIRECT, else `posix_fadvise` DONTNEED), then up to 0.5 s read in a row. The file is removed at
+  once; the whole probe takes about 1–3 s. One probe at a time, kept per device until arcaded
+  restarts (`chains.probe` with `fresh: true` measures again, at most once a minute). Any error
+  gives "unknown", never a failed install. chains.add and the startup chooser measure when nothing
+  is kept yet; `chains.list` only reads what is kept (and starts a probe of this arcade's drive in
+  the background the first time), so its rows say "not measured" until then.
+- **HDD-class** = the disk spins (on a real machine), or fewer than **400 random reads/s**
+  (measured with the probe: a busy shared 8 TB HDD 17–27/s, a SATA SSD under LVM ~10,200/s, an
+  NVMe SSD ~19,000/s).
+- **Large chain** = **64 GB** or more for the mode, as arcades report it (`sizes.modes[mode]`).
+- **The coin set** is taken as 1/32 of the chain's bytes, the same estimate the build uses to
+  decide whether it derives the coins in memory: it fits when `ARCADE_INIT_COINS_MB` (default
+  4096, at most three quarters of MemTotal) is at least that.
+
+| Rule (first that applies) | Choice |
+|---|---|
+| `check` refuses the chain or mode | plain, with check's reason |
+| the drive isn't measured, or nothing could be told | init (the old default) |
+| SSD-class drive | init |
+| HDD-class, no size reported for the chain | init |
+| HDD-class, chain under 64 GB (Pepecoin, Luckycoin, Flopcoin) | init |
+| HDD-class, large chain, coin set fits `ARCADE_INIT_COINS_MB` | init (coins worked out in memory) |
+| HDD-class, large chain, coin set over `ARCADE_INIT_COINS_MB` | **plain** (provisional) |
+
+Why this way: init is at least as fast as plain on SSDs (Pepecoin on a SATA SSD: 0.79x before the
+speed fixes, ~1.0–1.11x after), and expected to win clearly on big chains there. Its weak spot is
+a slow disk: on a busy shared 8 TB HDD the Dogecoin tx-index pass took 17 h 46 m (~4–5 h on an
+SSD), and when the coin set doesn't fit in memory the coin derivation does one random read per
+spent coin. Plain is chosen only where all three meet. The reason says what would make it init
+instead (an SSD, or the `ARCADE_INIT_COINS_MB` this machine could hold), and `init: true` always
+gets init. Example of `init_auto`:
+
+```
+{"choice": "plain", "rule": "slow_drive_large_chain", "provisional": true, "drive_class": "hdd",
+ "why": "plain (provisional): a slow drive (27 random reads/s, sdb spins), a large chain (180 GB) and a coin set (~5.6 GB) over the coin memory (4.0 GB, ARCADE_INIT_COINS_MB): ...",
+ "probe": {"disk": "sdb", "rotational": true, "reads_per_s": 27, "seq_mb_s": 1.5, "write_mb_s": 31.1, "file_mb": 40, "direct": true, ...},
+ "chain_bytes": 193273528320, "coins_bytes": 6039797760, "coins_budget": 4294967296, "mem_total": 49392123904, ...}
+```
 
 **An operator who already runs the coin's Core** is asked in the app's installer ("Do you already
 run Dogecoin Core on this computer?"). Yes, with its data folder: `chains.add` gets `core_dir`
@@ -24,7 +80,9 @@ run Dogecoin Core on this computer?"). Yes, with its data folder: `chains.add` g
 and read in place when the install starts (`chains.copy_from_dir`, crate::localcopy), which is
 faster than any download. That Core must be stopped by then; if it isn't, the install carries on
 from the network and the event log says why. `chains.list` says per chain whether a new install
-would be an init install (`init_install`), for the installer's wording.
+on this arcade's own drive would be an init install (`init_install`, with `init_why_not` and
+`init_auto` as in chains.add's answer), for the installer's wording. A chain added on another
+drive is decided for that drive when it is added.
 
 **Which chains:** those with an **init checkpoint** in the release (`ChainParams::init_checkpoint`),
 no proof of stake and no MWEB. `chains.add` with init refuses the others with the reason (by default they install plain):
@@ -94,8 +152,8 @@ a restart. `arcade chain status <key>` shows a row per phase (`Init · headers`,
 | Phase | What happens | Checked here |
 |---|---|---|
 | **headers** | Headers from up to 8 P2P peers (one per /16 or IPv6 /32) and the arcades offering the chain over bk. Each source is asked with a locator along our *best header* chain (the tip is still genesis). Then each is asked what follows our best header's *parent*. | Every header: link, proof of work, difficulty step, median time, future time (the normal header checks). Done only when **3 independent sources** answer with our best header itself, **and** its total work is at least the chain's `min_chain_work`. An empty answer never counts, nor a source on another tip, behind us, failing, or sending a bad header. Sources are keyed by network group (/16, IPv6 /32), P2P peers and arcades alike (an arcade by its address, resolved): one host, or one range, counts once however many ports or arcade ids it shows. **And the best header chain runs through the release's init checkpoint.** **Header spam:** a source that sends more than 20,000 headers in a round on a branch with less work than ours at the same height (or, past our best header, less work than it), or more than 16 KiB of headers per new header it brings (plus one full message), is left out of the round; no branch may start under the init checkpoint. |
-| **blocks** | Every block on the best header chain not stored yet, fetched from every source at once (arcades + 24 P2P peers, as psync), **in any order**. Each worker checks and stores its own job (`ChainDb::init_store`). Nothing is connected, no index is touched. Then **headers again**: the two repeat until a headers round finds nothing new and no header lacks its block. | The block is the one asked for (hash), rebuilds byte-identically, coinbase first, merkle root = header's, no mutated tree (CVE-2012-2459), **no bytes after its transactions** (except Litecoin's MWEB block), **its own AuxPoW proves the work** (merge-mined chains: it is the copy kept and served), and **where SegWit is on at its height, the witness commitment matches** (a copy with witnesses stripped has the same txids and merkle root, so only this catches it). A refused or missing block goes back in the queue for a source that hasn't failed it yet; a source that refuses, leaves out or fails three batches in a row, or has failed every job left, steps aside. A round with no source working for 6 minutes ends and starts again. |
-| **build** | (1) the stored blocks join the main chain (HEIGHT rows); (2) the tx index in one sorted pass (`write_txs_for`); (3) the coin set derived from the blocks (`Replay` in memory up to `ARCADE_INIT_COINS_MB`, else `DiskReplay`), **while** `rules::replay` checks every block's rules and scripts on every core; (4) only once both passed, the coin set is written (`apply_coin_diff`); (5) the tip moves to *best − 288*. | Every input spends a coin made before it (an earlier block, or an earlier transaction of its own block) and not spent before (else the build stops); the chain's coin and block rules (`value_rules`, `block_rules`: subsidy, fees, maturity, sizes, sigops, BIP34, lock times, versions, scripts with the flags of their height above the newest checkpoint, or all with `ARCADE_VERIFY_ALL_SCRIPTS=1`; Bitcoin's one checkpoint is a header fence only, so all). A block the rules refuse is **dropped and fetched again once** (its body may be a source's damaged copy): its rows go, the phase goes back to blocks, and the build starts over from step 1 (STATE `init_refetched` lists them). Refused again, it is the chain's own: the build stops. |
+| **blocks** | Every block on the best header chain not stored yet, fetched from every source at once (arcades + 24 P2P peers, as psync), **in any order**. Each worker checks and stores its own job (`ChainDb::init_store`). Nothing is connected, no index is touched. (Most of them are already stored by then: blocks are stored while the headers come in, below.) Then **headers again**: the two repeat until a headers round with agreement finds every block the build needs stored (below: the newest blocks may still be missing). | The block is the one asked for (hash), rebuilds byte-identically, coinbase first, merkle root = header's, no mutated tree (CVE-2012-2459), **no bytes after its transactions** (except Litecoin's MWEB block), **its own AuxPoW proves the work** (merge-mined chains: it is the copy kept and served), and **where SegWit is on at its height, the witness commitment matches** (a copy with witnesses stripped has the same txids and merkle root, so only this catches it). A refused or missing block goes back in the queue for a source that hasn't failed it yet; a source that refuses, leaves out or fails three batches in a row, or has failed every job left, steps aside. A round with no source working for 6 minutes ends and starts again. |
+| **build** | (1) the stored blocks join the main chain (HEIGHT rows); (2) the tx index in one sorted pass (`write_txs_for`); (3) the coin set derived from the blocks (in memory up to `ARCADE_INIT_COINS_MB`; past it, by a sorted join of every spend to its coin, below, or with `ARCADE_INIT_JOIN=0` the older `DiskReplay`), **while** every block's rules and scripts are checked on every core; (4) only once both passed, the coin set is written (`apply_coin_diff`); (5) the tip moves to *best − 288*. | Every input spends a coin made before it (an earlier block, or an earlier transaction of its own block) and not spent before (else the build stops); the chain's coin and block rules (`value_rules`, `block_rules`: subsidy, fees, maturity, sizes, sigops, BIP34, lock times, versions, scripts with the flags of their height above the newest checkpoint, or all with `ARCADE_VERIFY_ALL_SCRIPTS=1`; Bitcoin's one checkpoint is a header fence only, so all). A block the rules refuse is **dropped and fetched again once** (its body may be a source's damaged copy): its rows go, the phase goes back to blocks, and the build starts over from step 1 (STATE `init_refetched` lists them). Refused again, it is the chain's own: the build stops. |
 | **done** | The normal sync connects the last 288 blocks (with undo records, so the tip can reorg as usual) and follows. The address index and the protocol indexes are built from the stored blocks by their existing backfill paths (STATE `addr_backfill` from 1, the index walks). | As any sync. |
 
 Each build step is recorded in STATE `init_built` once done (`main`, `txs`, `coins`, `rules`); the
@@ -110,7 +168,8 @@ stays at genesis.
 **Scratch space.** The build's scratch is a folder beside the chain's own (`<chain>.initsync`), so
 on the drive the chain was put on, not the arcade's home drive. Before the build it checks there
 is room for the steps left (the tx index sort ~6% of the chain file, the coin set derived on disk
-~55%, unless `ARCADE_INIT_COINS_MB` holds it in memory: over 1/32 of the chain file) and waits,
+~90% with the sorted join, ~65% once the rules are checked, ~55% the older way, unless
+`ARCADE_INIT_COINS_MB` holds it in memory: over 1/32 of the chain file) and waits,
 saying how much it needs, until there is. Removing the chain removes the scratch; a chain in an
 init install can't be moved to another drive until it is built. `ARCADE_INIT_COINS_MB` is taken
 as at most three quarters of the machine's memory (MemTotal; a cgroup's MemoryMax is not read)
@@ -135,6 +194,71 @@ half an hour) for the init phases to leave before it deletes the chain's file.
   `v1copy::checkpoint` only runs in the normal loop after it.
 - The sync watchdog counts it as held (no stall alarms while it stores).
 
+## When the build starts (no chasing the newest blocks)
+
+The build builds to the best header less 288 (`TAIL`); the normal sync connects the rest. So the
+build only needs the blocks up to there. After a headers round with agreement (3 sources, the
+work, the checkpoint), the phase goes to **build** as soon as every block up to that height is
+stored and the blocks still missing are the newest ones only: a run up to the best header
+(`Lacking::ready`). Those are the normal sync's after the build. Before, the phases repeated
+until a headers round found nothing new at all: on Dogecoin (one-minute blocks) every round took
+1.5 to 2.5 minutes and found the 1 to 5 blocks that came during the one before, so after its first
+blocks round (6,471,162 blocks in 2 h 56 m) it went round 30 times (2 h 46 m) before a round
+happened to find none. Now that is one more headers round (minutes), then the build.
+
+Why only a run at the top: blocks are numbered by height (below); the normal sync numbers the
+blocks it stores next in the order it connects them, which is height order only if every block
+it fetches lies above every stored one. A gap lower down is filled by the blocks phase first, as
+before. Nothing about the trust changes: the build still only starts from a headers round with
+agreement, work and the checkpoint, and builds only up to a height under its best header; the
+build's first step still refuses to start if a block under its target isn't stored.
+`ARCADE_INIT_UPTO` is as before (store up to that height, never build).
+
+## Blocks during the headers
+
+The headers phase is one source at a time, header after header (Dogecoin: 6.47 M AuxPoW headers
+in 2 h 40 m), and the blocks used to wait for all of it. Now, while a headers round runs, a
+second thread stores the blocks of the headers already stored, as in the blocks phase (the same
+`psync::run_store`, its own connections: the arcades offering the chain and 24 P2P peers, store
+only, any order, each block checked against its header):
+
+- Along the best header chain as it is at that moment, from height 1 in the first round (in a
+  later round, from where it started), up to `EARLY_MARGIN` (2,000) under the best header the
+  round has reached so far, and never above `ARCADE_INIT_UPTO`.
+- Store rounds start once at least `EARLY_MIN` (20,000) heights are ready: one walk down from
+  the best header finds the blocks not stored yet, stored in rounds of at most `EARLY_MAX`
+  (250,000); then the same again from where they ended, with the headers that came in meanwhile.
+- When the headers round ends, the store round running finishes (none starts); the blocks phase
+  then fetches whatever is still missing, as before. A store round that ends early (no source,
+  the drive too full) ends the early blocks for that round; the blocks phase sees to it.
+- Timing: `blocks during headers round N: ...` (blocks, MB, store rounds). Status shows the
+  blocks stored meanwhile on the `Init · blocks` row.
+
+**The trust model is the same.** Agreement, `min_chain_work` and the checkpoint still gate the
+build, which builds only from the best header chain of a headers round that passed them. A
+block stored early is only stored (no coins, no index) and had to match the header it was
+asked for. **What it can cost:** headers from one source are not agreed yet. If the first
+source feeds a branch (made up at low difficulty from far down, or an honest short fork), the
+blocks of that branch get fetched too (only that source can send a made-up branch's blocks:
+its sources step aside when nobody sends them, and the round ends after 6 minutes without a
+working source). When the real chain's headers overtake it, the real blocks take those heights'
+block numbers and the branch's bodies are dropped (`init_slot`, as when the best chain moves
+between rounds), or are never used. So a lying first source can waste bandwidth and some disk,
+not make anything be built. Under the checkpoint nothing can be wasted: no branch may start under
+it. The two also share the drive, the CPU and the link: the headers may come in a little slower
+while the blocks are stored, but on Dogecoin both took about the same time one after the other,
+so overlapping them should save most of the shorter one (estimated 1.5 to 2.5 h of the 5 h 36 m).
+
+## Status stays quick
+
+`chains.status` (and `/api/v1/status?chain=`) used to count the stored blocks of an init install
+by walking the best header chain down to the tip (6.4 M header reads on Dogecoin), cached for
+30 s under one lock. With the drive busy storing blocks the walk took longer than the callers
+waited, every later call queued on the lock, and status for that chain stopped answering for
+hours. Now the count is the chain file's block count (a table stat: no walk) less the connected
+blocks, or, for a chain kept in the shared file, what the phase loop last counted. No status
+path walks the headers.
+
 ## Timing
 
 Every phase writes a timing line, kept with the chain (STATE `init_timing`, the last 40, in
@@ -142,10 +266,13 @@ Every phase writes a timing line, kept with the chain (STATE `init_timing`, the 
 
 ```
 headers round 1: 925012 new headers to 925012 in 9m 12s · 1675.4 headers/s
-blocks round 1: 925012 blocks, 721034.2 MB stored in 3h 10m 04s · 81.1 blocks/s · 63.2 MB/s
+blocks during headers round 1: 912000 blocks, 690000.0 MB stored in 40 store rounds while the headers came in
+blocks round 1: 13012 blocks, 31034.2 MB stored in 4m 10s · 52.0 blocks/s · 124.1 MB/s
 build main: 924724 heights joined in 41.2s
 build txs: 1201234567 tx index rows in 58m 10s · 344123.0 rows/s
-build coins: 924724 blocks derived on disk in 1d ... · 9.8 blocks/s
+build join: ... coins and outputs, ... spends from block 41000 on in sorted runs; ... spends joined to their coins in ... (no tx index lookups), ... coins
+build rules joined: 883724 blocks checked (heights 41001..924724) with the joined coins in ... · ... blocks/s
+build coins: 924724 blocks derived on disk in ... · ... blocks/s
 build rules: 924724 blocks checked (heights 1..924724) in ... · ... blocks/s
 build coins written: 183000000 coins in ... · ... coins/s
 build: to block 924724 in ...: ...
@@ -235,11 +362,45 @@ borrowed home chain held every install in the queue (fixed on this branch).
 
 ## Speed (Bitcoin, ~925k blocks, ~720 GB of blocks, ~1.2 billion transactions, ~3 billion inputs)
 
-What is parallel: block download and the per-block checks (every worker), the rules and script
-check (`rules::replay`, all cores, each spent coin read as one transaction row, not its block).
-What is serial: the header download (minutes), the store's single writer (bulk appends), the tx
-index read pass (one thread hashing every transaction), the coin derivation (one thread, one
-tx-index lookup per input), the address build afterwards (its own sorted passes, ADDRBUILD.md).
+What is parallel: block download and the per-block checks (every worker), the block readers of
+the build's passes (up to 8 threads reading and parsing), the rules and script check (all cores).
+What is serial: the header download (minutes), the store's single writer (bulk appends), the one
+pass's replay (one thread, in height order: the coin set in memory, or past its budget writing
+the join's runs), the join's merge (one thread), the address build afterwards (its own sorted
+passes, ADDRBUILD.md).
+
+**The build's reads are sequential.** The one pass (crate::initpass) reads the stored blocks once
+for the tx index, the rules check and the coin set while the coin set fits `ARCADE_INIT_COINS_MB`:
+no lookups at all. Past the budget, the older way looked up every input's coin in the tx index
+twice (once for the coin set, once for the rules check): billions of random reads, days on a
+spinning disk. Now (crate::initjoin, on unless `ARCADE_INIT_JOIN=0`):
+
+1. The one pass writes the coins it holds when the budget is passed, then every later output and
+   spend, to sorted run files keyed by the outpoint (txid, output number) and where it happens.
+2. One merge over those runs gives each spend its coin (made before it and not spent yet; a txid
+   made twice spends the later copy made before the spend). Every coin nothing spent goes to the
+   coin set's runs, in the order the coin set is stored (written as before by `apply_coin_diff`);
+   every spend with its coin goes to runs ordered by the spending block.
+3. A second pass over the blocks, from where the rules check stopped, hands each block to the
+   checkers with its spent coins read in order from those runs.
+
+A spend with no coin (never made, made later, spent already) still refuses the blocks as before
+(same error), and its block is checked against the rules the older way, so a broken chain gets the
+same answer. Tested equal to the older way (tables, coin set and totals, the rules report) with
+the budget passed part way and from the first block, stopped and resumed in the merge and in the
+rules pass, and on broken chains. Cost: more scratch space than the older way (the runs carry
+each coin's script, and a second set for the rules), about 90% of the chain file at worst.
+
+Measured (2026-11-25, the mini, NVMe, Pepecoin 1..=1,304,039 read from a synced chain's files,
+nothing written, a timing tool with a 400 MB coin budget, passed at block
+296,627): the one pass 102 s, the merge of 85.6 million run rows (53.0 M coins and outputs,
+32.6 M spends) 51 s, the rules check of blocks 296,628 onwards with the joined coins 84 s; 245 s
+in all, on a box busy with other work. The tx index rows, the coin set (20,432,857 coins) and
+the rules report (1,304,039 blocks, 35,305,848 inputs, 0 broken) came out with the same digests
+as the one pass with the whole coin set in memory. The older way would have looked up about 70.6
+million spent coins in the tx index for the same build (every input once for the coin set on
+disk, the inputs up to the budget once more, the rest once more for the rules); the join looked
+up none. Not measured on a spinning disk yet.
 
 Rough estimates, not measured on mainnet yet:
 
@@ -248,17 +409,15 @@ Rough estimates, not measured on mainnet yet:
 | headers | ~10 min | ~10 min |
 | blocks (network-bound, ~60–110 MB/s from 24 peers) | 2–4 h | 3–6 h (HDD writes) |
 | tx index (read 720 GB + sort 1.2 G rows) | ~1 h | 3–5 h |
-| coin set (`ARCADE_INIT_COINS_MB=24000`: in memory) | 2–3 h, alongside the rules | on disk (~350 GB scratch), random tx-index lookups: 1–3 days |
-| rules + scripts (all cores) | 4–8 h (the longest step) | 2–4 days |
-| **total to the tip** | **~8–14 h** | **~4–7 days** |
+| coin set (`ARCADE_INIT_COINS_MB=24000`: in memory) | 2–3 h, in the one pass with the rules | past the budget: the sorted join, up to ~650 GB scratch, sequential reads and writes (not measured; the older lookups were estimated at 1–3 days) |
+| rules + scripts (all cores) | 4–8 h (the longest step) | spent coins come in order, no random reads (not measured; the older way was estimated at 2–4 days) |
+| **total to the tip** | **~8–14 h** | not measured (the older way was estimated at ~4–7 days) |
 | today (per-block connect + indexes) | days (the first Bitcoin sync) | weeks |
 
 Then the address index builds in the background as after any catch-up.
 
-The HDD box is limited by random reads: one tx-index lookup per input in the coin derivation
-and in the rules check. The next step to make those sequential is a sorted join of all inputs
-against the tx index (positions resolved in one merge pass) instead of a lookup per input; not
-built.
+The HDD estimates are not measured. On a disk shared with a chain at its tip, the drive pacer
+(below) still makes the build wait whenever that chain falls behind.
 
 ## Code
 
@@ -267,7 +426,10 @@ built.
 - `crates/arcade-chaindb/src/coreimport.rs`: `check_stored_block` (now with the witness
   commitment check), `write_stored`, `write_txs_for`, `Replay`, `DiskReplay`, `apply_coin_diff`.
 - `crates/arcade-chaindb/src/rules.rs`: `replay` (spent coins read as one transaction each).
-- `crates/arcaded/src/initsync.rs`: the phases in the chain thread, status rows.
+- `crates/arcade-chaindb/src/initpass.rs`: the one pass; `crates/arcade-chaindb/src/initjoin.rs`:
+  the sorted join past the coin set's budget (`ARCADE_INIT_JOIN=0`: the older lookups).
+- `crates/arcaded/src/initsync.rs`: the phases in the chain thread (`with_early_blocks`: blocks
+  stored during a headers round), status rows.
 - `crates/arcaded/src/psync.rs`: `run_store` (store-only, any order).
 - `crates/arcade-chain/src/params.rs`: `ChainParams::min_chain_work`.
 
@@ -278,9 +440,43 @@ starves a chain on the same drive that was at its tip: each new block's reads wa
 install (seen on node 2, 2026-11-23: Bitcoin stuck 8 blocks behind for 2 h while Dogecoin's
 init wrote ~50 MB/s to the same 8 TB disk). So bulk work yields (crate::drivepace): a monitor
 looks at every running chain every 5 s, and a chain that was at its tip in the last 6 h and is
-now more than 2 blocks behind marks its drive as starved. The init loops (each 16 MB stored,
+now more than 2 blocks behind marks its drive as starved. So does one that knows a newer header but whose tip has not moved for 10 minutes: a chain starved badly enough fetches no headers either (the same thread does both), so it never looks more than one block behind (seen on node 2, 2026-11-24: Bitcoin 1 behind by its own headers and 25 behind in fact, for 4.5 h, while Dogecoin's init build read the same disk). A chain that was at its tip longer than 6 h ago no longer counts, so a chain broken for other reasons can't slow an install forever. The init loops (each 16 MB stored,
 each 500 or 1,000 blocks of the tx index, coin set and rules replay) call
 `arcade_chaindb::pace::wait`, which waits while the drive is starved, at most 30 s at a time,
 so an install never stops for good. Chain status shows `drive_pace` while it yields; the event
 log says when it starts and stops. `ARCADE_DRIVE_PACE=0` turns it off.
+
+Those rules act only once a chain has already fallen behind, and on a badly starved disk that
+can take a long time to show. So the pacer also watches the disk itself (Linux only):
+
+- **How busy the drive is**, from `/proc/diskstats`: the share of the last 5 s the disk had at
+  least one request in flight. For a chain on a partition it reads the whole disk's line (the
+  disk's other partitions share its head and its queue); a device-mapper volume (LVM, LUKS) uses
+  its own line. A file system with no block device of its own (btrfs subvolumes, overlay,
+  network) has no line, so this rule never fires there.
+- **How much tasks wait on I/O**, from Linux's pressure figures (PSI) over the last 10 s: "some"
+  (at least one task waiting) and "full" (every running task waiting at once). It reads
+  arcaded's own cgroup's `io.pressure` when it can (its own threads waiting, not other programs'
+  on other disks), else `/proc/pressure/io` for the whole machine.
+
+A drive that a chain following its tip lives on (at its tip in the last 6 h, not in init, not
+paused) comes **under pressure** when it is at least 90% busy and pressure is high ("some" at
+least 40% or "full" at least 20%) on 2 looks in a row (10 s). It stays under pressure until it is
+below 70% busy or pressure is low ("some" under 20% and "full" under 10%) on 3 looks in a row, so
+it does not flap. A busy disk alone, or pressure alone, is not enough: a disk can be 100% busy
+with a short, healthy queue, and pressure is for the whole machine (or cgroup), not one disk.
+On node 2 during the 2026-11-24 slowdown both were far over these marks (the disk ~100% busy,
+"some" 50-60%, "full" 40-55%), so it would have fired within seconds.
+
+Under pressure the install slows down rather than stops: each unit of work waits at most 5 s
+(not 30 s), since no chain is known to be behind yet. If a chain does fall behind, the full wait
+applies. Status shows why, for example `slowing down for the drive: drive 97% busy (9 in
+flight), I/O pressure 63% (btc following its tip)`, and the event log says so when it starts (at
+most every 30 min per drive). With no figures (not Linux, an old kernel, a container or VPS that
+hides them) nothing changes: only the rules above apply. `ARCADE_DRIVE_PACE_PSI=0` turns just
+this rule off.
+
+Caveat: on a fast SSD or NVMe drive "busy" can read near 100% while the drive still has plenty of
+room (it serves many requests at once); the pressure figure keeps that from firing on its own,
+but the rule is tuned for spinning disks.
 

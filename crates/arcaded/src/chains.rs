@@ -300,13 +300,75 @@ fn save_queue(node: &Node, q: &[Value]) {
 /// (Martin 2026-11-12: while Pepecoin testnet syncs, other installs wait in the queue as they do
 /// behind any other chain), then the ARCADE chain when it is installed here, then the installed ones.
 pub fn installing_now(node: &Node) -> Option<&'static ChainParams> {
+    install_hold(node).map(|h| h.0)
+}
+
+/// Why a chain holds installs (and sealing, crate::arcseg::catalog_round) back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hold {
+    /// The home chain is syncing.
+    Home,
+    /// The ARCADE chain, installed here, is catching up with the arcades it is linked to.
+    Arcade,
+    /// An installed chain is being synced or taken in.
+    Installing,
+}
+
+/// [`installing_now`], with why.
+pub fn install_hold(node: &Node) -> Option<(&'static ChainParams, Hold)> {
     if home_syncing(node) {
-        return Some(node.params);
+        return Some((node.params, Hold::Home));
     }
     if let Some(p) = arcade_syncing() {
-        return Some(p);
+        return Some((p, Hold::Arcade));
     }
-    busy_runs(node).into_iter().next()
+    busy_runs(node).into_iter().next().map(|p| (p, Hold::Installing))
+}
+
+/// Blocks a holding chain is still behind, where that is cheap to know: the best height heard (headers, arcades on
+/// the mesh, lenders) less its own.
+fn hold_behind(node: &Node, p: &ChainParams, hold: Hold) -> Option<u64> {
+    let lent = node.offers_for(p.key).iter().map(|o| o.3).max();
+    match hold {
+        Hold::Home => Some(crate::borrow::home_lag(node).0 as u64),
+        Hold::Arcade => Some(lent?.saturating_sub(crate::arcsvc::height()?)),
+        Hold::Installing => {
+            let c = p.chain_no;
+            let tip = node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0) as u64;
+            let best = node.chain.best_header(c).ok().flatten().and_then(|h| node.chain.header(c, &h).ok().flatten()).map(|r| r.height as u64).unwrap_or(0);
+            Some(best.max(lent.unwrap_or(0)).saturating_sub(tip))
+        }
+    }
+}
+
+/// What a queued install waits for, for chains.add and chains.queue: the holding chain (key, name), why, and how far
+/// behind it is when known; else the queue itself (`ahead` entries before it, or the queue held by queue.hold).
+fn blocked_by(hold: Option<(&str, &str, Hold)>, behind: Option<u64>, ahead: usize, held: bool) -> Value {
+    let Some((key, name, why)) = hold else {
+        return if held {
+            json!({"reason": "queue_held", "why": "the install queue is held (queue.hold in the arcade's folder)"})
+        } else {
+            let why = if ahead == 0 { "next in the queue: it starts at the queue's next turn".to_string() } else { format!("{ahead} queued before it go first, one at a time") };
+            json!({"reason": "queue", "why": why, "ahead": ahead})
+        };
+    };
+    let (reason, text) = match why {
+        Hold::Home => ("home_syncing", format!("{name}, this arcade's home chain, is syncing")),
+        Hold::Arcade => ("arcade_catching_up", format!("{name} is catching up with the arcades it is linked to")),
+        Hold::Installing => ("installing", format!("{name} is being installed")),
+    };
+    let mut v = json!({"key": key, "name": name, "reason": reason, "why": text});
+    if let Some(b) = behind {
+        v["blocks_behind"] = json!(b);
+    }
+    v
+}
+
+/// [`blocked_by`] as things stand: for an entry with `ahead` queued before it (`skip`: the chain asking, which never
+/// waits for itself).
+fn blocked_now(node: &Node, skip: &str, ahead: usize) -> Value {
+    let hold = install_hold(node).filter(|h| h.0.key != skip);
+    blocked_by(hold.map(|(p, h)| (p.key, p.name, h)), hold.and_then(|(p, h)| hold_behind(node, p, h)), ahead, queue_held(node))
 }
 
 /// The ARCADE chain, when it is installed here and hasn't caught up yet.
@@ -473,7 +535,15 @@ pub fn queue_list(node: &Node) -> Value {
             json!({"position": i + 1, "key": key, "name": by_key(key).map(|p| p.name), "mode": e["mode"], "with": e["with"], "at": e["at"], "resume": is_resume(e)})
         })
         .collect();
-    json!({"installing": installing_now(node).map(|p| p.key), "queue": rows, "hidden": hidden(node), "plan_done": plan_done(node)})
+    let blocked = (!rows.is_empty()).then(|| blocked_now(node, "", 0));
+    json!({"installing": installing_now(node).map(|p| p.key), "queue": rows, "hidden": hidden(node), "plan_done": plan_done(node), "blocked_by": blocked})
+}
+
+/// A file named `queue.hold` in the arcade's folder holds the queue: it takes no turn (nothing
+/// starts or resumes from it) and its entries stay as they are. Removing the file lets it go on,
+/// no restart needed. For a measured test that needs the drives quiet while installs are paused.
+fn queue_held(node: &Node) -> bool {
+    node.home.join("queue.hold").exists()
 }
 
 /// Every 20 s: when no chain is being installed, the next entry in the queue gets its turn.
@@ -490,7 +560,7 @@ pub fn run_queue(node: Arc<Node>) {
 /// One turn of the queue: when nothing is being installed, the next entry installs its chain or
 /// resumes it.
 fn queue_step(node: &Arc<Node>) {
-    if installing_now(node).is_some() {
+    if queue_held(node) || installing_now(node).is_some() {
         return;
     }
     let e = {
@@ -715,6 +785,11 @@ pub fn plan(node: &Arc<Node>, keys: &[String], mode: &str, skip: bool, core_dirs
     let chosen_keys: Vec<&str> = chosen.iter().map(|p| p.key).collect();
     let hide = plan_hidden(&all, &chosen_keys, &always_shown(node));
     save_hidden(node, &hide);
+    // This arcade's drive probed before the queue's lock is taken (up to ~3 s, once per drive):
+    // each chain's init-or-plain pick below reads it (crate::initauto).
+    if let (true, Ok(d)) = (crate::initauto::on(), crate::initauto::dir_for(node, "home")) {
+        let _ = crate::diskprobe::probe(&d, false);
+    }
     let queued = {
         let _g = QLOCK.lock().unwrap();
         let mut q = queue(node);
@@ -730,12 +805,13 @@ pub fn plan(node: &Arc<Node>, keys: &[String], mode: &str, skip: bool, core_dirs
         // Into the queue by size, with any chains already waiting (one install at a time, smallest first).
         for k in &order {
             insert_by_size(&mut q, json!({"key": k, "mode": mode, "with": [], "at": at, "bytes": bytes[k]}), |e| queued_bytes(node, e));
-            // The operator's Core folder, else init where the chain allows it, as chains.add does.
+            // The operator's Core folder, else init or plain as chains.add picks it (on this arcade's drive).
             let core = cores.get(k.as_str()).cloned();
             let asked = if core.is_some() { Some(false) } else { None };
             let allowed = by_key(k).ok_or_else(|| format!("unknown chain {k}")).and_then(|p| crate::initsync::check(p, mode));
-            if let Ok((init, _)) = crate::initsync::choose(asked, true, allowed, crate::initsync::default_on()) {
-                crate::initsync::request(node, k, init);
+            let auto = |a: &Result<(), String>| by_key(k).filter(|_| a.is_ok()).and_then(|p| crate::initauto::auto(node, p, mode, "home", true));
+            if let Ok(c) = crate::initsync::choose(asked, true, allowed, crate::initsync::default_on(), auto) {
+                crate::initsync::request(node, k, c.init);
             }
             crate::coreboot::remember_dir(node, k, core);
         }
@@ -781,7 +857,7 @@ pub fn add(node: &Arc<Node>, key: &str, mode: &str, indexes: Vec<String>) -> Res
             let _g = QLOCK.lock().unwrap();
             let mut q = queue(node);
             if let Some(i) = q.iter().position(|e| e["key"] == p.key) {
-                return Ok(json!({"queued": true, "key": p.key, "position": i + 1, "behind": behind}));
+                return Ok(json!({"queued": true, "key": p.key, "position": i + 1, "behind": behind, "blocked_by": blocked_now(node, p.key, i)}));
             }
             let bytes = crate::sizes::for_chain(node, p.key)["modes"][mode].as_u64();
             let at = insert_by_size(&mut q, json!({"key": p.key, "mode": mode, "with": indexes, "at": arcade_app::now(), "bytes": bytes}), |e| queued_bytes(node, e));
@@ -795,7 +871,7 @@ pub fn add(node: &Arc<Node>, key: &str, mode: &str, indexes: Vec<String>) -> Res
             let n = node.clone();
             std::thread::spawn(move || queue_step(&n));
         }
-        return Ok(json!({"queued": true, "key": p.key, "position": at + 1, "behind": behind}));
+        return Ok(json!({"queued": true, "key": p.key, "position": at + 1, "behind": behind, "blocked_by": blocked_now(node, p.key, at)}));
     }
     add_now(node, key, mode, indexes)
 }
@@ -816,6 +892,20 @@ fn install_home(node: &Arc<Node>) -> Result<Value, String> {
 
 /// chains.remove for the home chain: its blocks and indexes go, and it is borrowed again. Coins on it are not
 /// lost: they are on the chain, and the wallet's keys stay.
+/// A removed coin's seals go with its data (arcseal::remove_chain) and its Earn ARCADE switch goes back to the default.
+/// A sealing run on it ends at its next batch (it is no longer kept): waited for first, until half an hour from `t0`.
+fn drop_seals(n: &Node, key: &str, name: &str, t0: std::time::Instant) {
+    let mine = format!("{key} ");
+    while crate::arcseal::sealing().is_some_and(|b| b.0.starts_with(&mine)) && t0.elapsed() < std::time::Duration::from_secs(1800) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let seals = crate::arcseal::remove_chain(n, key);
+    crate::arcseg::forget_earn(n, key);
+    if seals > 0 {
+        eprintln!("arc: {name} removed: {seals} sealed or open segments of it went too");
+    }
+}
+
 fn remove_home(node: &Arc<Node>) -> Result<Value, String> {
     let p = node.params;
     if !crate::homeinst::installed() {
@@ -829,11 +919,12 @@ fn remove_home(node: &Arc<Node>) -> Result<Value, String> {
     crate::homeinst::set_removing(true);
     crate::borrow::manage(node);
     let n = node.clone();
-    let (c, name) = (p.chain_no, p.name);
+    let (c, name, key) = (p.chain_no, p.name, p.key);
     std::thread::spawn(move || {
         // Let the chain thread see it first (it checks every round and every few seconds while listening).
         std::thread::sleep(std::time::Duration::from_secs(20));
         while n.chain.remove_chain_batch(c, 20_000).map(|x| x > 0).unwrap_or(false) {}
+        drop_seals(&n, key, name, std::time::Instant::now());
         crate::homeinst::set_removing(false);
         let _ = n.app.event("chains", &format!("removed {name}'s blocks: it is borrowed from other arcades again"));
     });
@@ -1075,6 +1166,9 @@ pub fn remove_index(node: &Arc<Node>, key: &str, index: &str) -> Result<Value, S
     crate::chaindrive::not_moving(key)?;
     let p = by_key(key).ok_or_else(|| format!("unknown chain {key}"))?;
     let (home, cur, run) = current(node, key)?;
+    if is_rider(index) || index == "ord" {
+        crate::ixinitsvc::stop(p.chain_no);
+    }
     if rebuilding(key).is_some() {
         return Err(format!("the ord index on {} is being rebuilt; remove {index} when it's done", p.name));
     }
@@ -1167,6 +1261,7 @@ pub fn remove(node: &Arc<Node>, key: &str) -> Result<Value, String> {
     let r = node.extra.lock().unwrap().remove(key).ok_or_else(|| format!("{key} is not installed"))?;
     r.stop.store(true, Ordering::Relaxed);
     crate::addrsvc::stop(r.params.chain_no);
+    crate::ixinitsvc::stop(r.params.chain_no);
     for ix in node.chain.indexers_for(r.params.chain_no) {
         node.chain.remove_indexer(r.params.chain_no, ix);
     }
@@ -1184,7 +1279,9 @@ pub fn remove(node: &Arc<Node>, key: &str) -> Result<Value, String> {
     let n = node.clone();
     let c = r.params.chain_no;
     let name = r.params.name;
+    let pkey = r.params.key;
     let scratch = crate::initsync::scratch(node, c);
+    let ix_scratch = crate::ixinitsvc::scratch(node, c);
     std::thread::spawn(move || {
         // Let the chain's threads see the stop first: a chain's own file is deleted whole.
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -1194,8 +1291,13 @@ pub fn remove(node: &Arc<Node>, key: &str) -> Result<Value, String> {
         while crate::initsync::running(c) && t0.elapsed() < std::time::Duration::from_secs(1800) {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
+        while crate::ixinitsvc::building(c) && t0.elapsed() < std::time::Duration::from_secs(1800) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&ix_scratch);
         while n.chain.remove_chain_batch(c, 20_000).map(|x| x > 0).unwrap_or(false) {}
+        drop_seals(&n, pkey, name, t0);
         let _ = n.app.event("chains", &format!("removed {name} and its data"));
     });
     Ok(json!({"removed": key}))
@@ -1320,6 +1422,12 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
         Some(r) => (r.mode.clone(), r.indexes.clone()),
         None => (node.home_mode.clone(), home_indexes(node)),
     };
+    // A bulk build of the ord index (crate::ixinitsvc): a row per phase.
+    if indexes.iter().any(|i| indexer_name(i) == crate::ixinitsvc::NAME) {
+        stages.extend(crate::ixinitsvc::stages(node, p));
+    }
+    // Index files written during an address or ord build (arcade_chaindb::ixdirect).
+    stages.extend(crate::ixinitsvc::direct_stages(node, p));
     for ix in &indexes {
         if ix == "addresses" {
             let blocks_pct = pct(tip, peer.max(1));
@@ -1476,6 +1584,11 @@ pub fn all() -> impl Iterator<Item = &'static ChainParams> {
 }
 
 /// Whether this arcade keeps `p`'s blocks in its own store.
+/// Whether an installed chain is paused (by hand or by the queue).
+pub fn is_paused(node: &Node, p: &ChainParams) -> bool {
+    node.extra.lock().unwrap().get(p.key).is_some_and(|r| r.paused.load(Ordering::Relaxed))
+}
+
 pub fn kept(node: &Node, p: &ChainParams) -> bool {
     (p.chain_no == node.params.chain_no && crate::homeinst::installed()) || node.extra.lock().unwrap().contains_key(p.key) || crate::arcsvc::runs(p)
 }
@@ -1567,23 +1680,34 @@ pub fn confirms_row(p: &ChainParams) -> Value {
     json!({"by": if p.staked_from().is_some() { "stake" } else { "work" }, "needs": p.lock_confirms()})
 }
 
-/// `chains.list` rows from what is known without reading any chain: installed, borrowed or
-/// neither, with "loading" set until the first full pass is in.
-/// Whether a new full install of the chain would be an init install by default (chains.add with
-/// no init), for the installer's wording.
-fn init_by_default(node: &Node, p: &ChainParams, arcade: bool) -> bool {
-    !arcade && p.chain_no != node.params.chain_no && crate::initsync::default_on() && crate::initsync::check(p, "full").is_ok()
+/// Whether a new full install of the chain on this arcade's drive would be an init install by
+/// default (chains.add with no init), for the installer's wording: `init_install`, `init_why_not`
+/// when not, and `init_auto` (the automatic choice, crate::initauto: from the drive's probe kept
+/// so far; the first call starts one in the background, so it never waits for it).
+fn init_by_default(node: &Node, p: &ChainParams, arcade: bool) -> (bool, Value, Value) {
+    if arcade || p.chain_no == node.params.chain_no {
+        return (false, Value::Null, Value::Null);
+    }
+    let allowed = crate::initsync::check(p, "full");
+    let auto = |a: &Result<(), String>| if a.is_ok() { crate::initauto::auto(node, p, "full", "home", false) } else { None };
+    match crate::initsync::choose(None, true, allowed, crate::initsync::default_on(), auto) {
+        Ok(c) => (c.init, json!(c.why_not), c.auto.map(|d| d.detail).unwrap_or(Value::Null)),
+        Err(_) => (false, Value::Null, Value::Null),
+    }
 }
 
+/// `chains.list` rows from what is known without reading any chain: installed, borrowed or
+/// neither, with "loading" set until the first full pass is in.
 fn quick_list(node: &Node) -> Value {
     let installed: std::collections::BTreeSet<String> = node.extra.lock().unwrap().keys().cloned().collect();
     let row = |p: &ChainParams, arcade: bool| {
         let home = p.chain_no == node.params.chain_no;
+        let (init_install, init_why_not, init_auto) = init_by_default(node, p, arcade);
         json!({"key": p.key, "name": p.name, "installed": (home && crate::homeinst::installed()) || installed.contains(p.key) || crate::arcsvc::runs(p), "home": home, "arcade": arcade,
                "borrowed": crate::borrow::is_borrowed(p.key), "state": "loading…", "loading": true, "sizes": null, "offers": node.offers_for(p.key).len(),
                "ord": !arcade && ord_start(p).is_some(), "tokens": if arcade { None } else { arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()) },
                "dunes": p.key == "doge", "dogefeed": p.key == "doge", "runes": p.key == "btc", "queued": queued_at(node, p.key),
-               "confirms": if arcade { Value::Null } else { confirms_row(p) }, "init_install": init_by_default(node, p, arcade)})
+               "confirms": if arcade { Value::Null } else { confirms_row(p) }, "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto})
     };
     let mut rows: Vec<Value> = ALL_CHAINS.iter().map(|p| row(p, false)).chain(crate::arcsvc::defined().map(|p| row(p, true))).collect();
     mark_rows(node, &mut rows, None);
@@ -1612,11 +1736,12 @@ pub fn list(node: &Node) -> Value {
         .iter()
         .map(|p| {
             let st = status(node, p.key).unwrap_or(json!({}));
+            let (init_install, init_why_not, init_auto) = init_by_default(node, p, false);
             json!({"key": p.key, "name": p.name, "installed": st["installed"], "home": st["home"], "mode": st["mode"],
                    "indexes": st["indexes"], "overall": st["overall"], "state": st["state"],
                    "ord": ord_start(p).is_some(), "tokens": arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()),
                    "dunes": p.key == "doge", "dogefeed": p.key == "doge", "runes": p.key == "btc", "sizes": crate::sizes::for_chain(node, p.key),
-                   "init_install": init_by_default(node, p, false),
+                   "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto,
                    "offers": node.offers_for(p.key).len(), "confirms": confirms_row(p),
                    "borrowed": st["borrowed"] == true, "lenders": st["lenders"], "tip": st["tip"], "floor": st["floor"], "mismatch": st["mismatch"],
                    "queued": q.iter().position(|e| e["key"] == p.key).map(|i| i + 1),
@@ -1794,6 +1919,12 @@ fn walk_indexes(node: &Node, run: &ChainRun, max_batches: usize) -> Option<bool>
             note(name, Some("waiting for an index copy being fetched".into()));
             continue;
         }
+        // Built in bulk from the stored blocks instead (crate::ixinitsvc): its walk goes on
+        // from where that build ends.
+        if crate::ixinitsvc::holds(node, p, name) {
+            note(name, Some("being built in bulk from the stored blocks (the Index init rows)".into()));
+            continue;
+        }
         let mut problem = None;
         let t0 = std::time::Instant::now();
         crate::watchdog::busy(p.key, Some(name));
@@ -1955,7 +2086,7 @@ fn parallel_catch_up(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer, top: u64
     // (Rounds that connect nothing count too, however long they took.)
     let (mut quick_fails, mut idle) = (0, 0);
     while !run.stop.load(Ordering::Relaxed) && !run.paused.load(Ordering::Relaxed) && !crate::coreboot::held(p.key)
-        && ours() + 2000 < top && quick_fails < 3 && idle < 2
+        && ours() + parallel_behind() < top && quick_fails < 3 && idle < 2
     {
         let t = std::time::Instant::now();
         let before = ours();
@@ -1977,7 +2108,15 @@ fn parallel_catch_up(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer, top: u64
 /// Whether to download from many P2P peers at once: the peer's height is over 2,000 blocks
 /// ahead of ours, and the last try (if any) is at least P2P_PARALLEL_REST ago.
 fn p2p_parallel_due(their: u64, ours: u64, last_try: Option<Duration>) -> bool {
-    their > ours + 2000 && last_try.is_none_or(|t| t >= P2P_PARALLEL_REST)
+    their > ours + parallel_behind() && last_try.is_none_or(|t| t >= P2P_PARALLEL_REST)
+}
+
+/// Blocks behind the network before every source is used at once (ARCADE_PARALLEL_BEHIND, at least 20; default
+/// 2,000). Lower it where writing is slow (a spinning disk): the blocks then wait in memory, fetched by many peers,
+/// instead of one peer that drops the connection while each batch is being written.
+fn parallel_behind() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ARCADE_PARALLEL_BEHIND").ok().and_then(|v| v.parse().ok()).unwrap_or(2000).max(20))
 }
 
 /// How long the one-peer path runs before the many-peer download is tried again.
@@ -2541,5 +2680,28 @@ mod plan_queue_tests {
         assert_eq!(hide(node, &other.to_uppercase(), false).unwrap()["key"], other, "any capitalisation");
         assert!(!hidden(node).iter().any(|k| k == other));
         assert!(hide(node, "nosuchcoin", true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod blocked_by_tests {
+    use super::*;
+
+    /// A queued install says what it waits for: the chain holding installs and why (with how far behind it is when
+    /// known), or the queue itself.
+    #[test]
+    fn a_queued_install_names_what_it_waits_for() {
+        let v = blocked_by(Some(("arctest", "ARCADE testnet", Hold::Arcade)), Some(42), 0, false);
+        assert_eq!((v["key"].as_str(), v["reason"].as_str(), v["blocks_behind"].as_u64()), (Some("arctest"), Some("arcade_catching_up"), Some(42)));
+        assert!(v["why"].as_str().unwrap().contains("ARCADE testnet"), "{v}");
+        let v = blocked_by(Some(("ltc", "Litecoin", Hold::Installing)), None, 2, false);
+        assert_eq!(v["reason"], "installing");
+        assert!(v["blocks_behind"].is_null(), "not known: left out");
+        assert_eq!(blocked_by(Some(("peptest", "Pepecoin testnet", Hold::Home)), Some(0), 0, false)["reason"], "home_syncing");
+        // Nothing installing: the entries before it, or the queue held.
+        let v = blocked_by(None, None, 3, false);
+        assert_eq!((v["reason"].as_str(), v["ahead"].as_u64()), (Some("queue"), Some(3)));
+        assert!(blocked_by(None, None, 0, false)["why"].as_str().unwrap().contains("next"));
+        assert_eq!(blocked_by(None, None, 3, true)["reason"], "queue_held");
     }
 }

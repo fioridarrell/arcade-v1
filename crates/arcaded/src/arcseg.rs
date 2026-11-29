@@ -173,6 +173,9 @@ pub fn on_items(net: &Net, blob: &[u8]) -> usize {
 #[derive(Default)]
 struct Cut {
     ranges: Vec<u64>,
+    /// The range being measured, part way: (its next height, bytes so far). A round's measuring stops when its time is
+    /// up, mid-range too, and the next round goes on from here.
+    part: Option<(u64, u64)>,
     roots: BTreeMap<u64, (u64, u64, Hash)>,
 }
 
@@ -216,28 +219,117 @@ pub fn unit_bytes(node: &Node, p: &ChainParams, family: u8, h: u32) -> Option<Ve
 /// The coins block `h` spends (segment::FAMILY_COINS), made from the blocks: each input's coin read from the
 /// transaction that made it. The same bytes on every arcade that keeps the chain.
 pub fn coins_record(node: &Node, p: &ChainParams, h: u32) -> Option<Vec<u8>> {
-    let block = arcade_chain::Block::parse_with(&block_bytes(node, p, h)?, &p.format).ok()?;
+    Units::new(node, p, segment::FAMILY_COINS).get(h)
+}
+
+/// Height `h`'s coins record from its block's transactions, each spent coin from `recent` (made in the heights just before, as a
+/// [`Units`] walks them) or else from `lookup` (the transaction that made it and the height it was made at). The
+/// block's own transactions go into `recent` as they come, so a spend later in the same block or a later height finds
+/// them there. Only transactions that aren't coinbases go in: a coinbase's txid can repeat (BIP30), and `lookup` gives
+/// the copy the store gives.
+fn coins_record_from(txs: &[arcade_chain::Tx], h: u32, mut recent: Option<&mut Recent>, lookup: &mut dyn FnMut(&arcade_chain::Hash256) -> Option<(arcade_chain::Tx, u32)>) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut n = 0u32;
-    for tx in block.txs.iter().filter(|t| !t.is_coinbase()) {
-        for i in &tx.inputs {
-            let (raw, b) = node.chain.tx_raw(p, &i.prevout.txid).ok()??;
-            let prev = arcade_chain::Tx::parse_with(&raw, &p.format).ok()?;
-            let o = prev.outputs.get(i.prevout.vout as usize)?;
-            let made_at = node.chain.block_height_of(p.chain_no, b).ok()??;
-            out.extend_from_slice(&i.prevout.txid.0);
-            out.extend_from_slice(&i.prevout.vout.to_le_bytes());
-            out.extend_from_slice(&o.value.to_le_bytes());
-            out.extend_from_slice(&made_at.to_le_bytes());
-            out.push(prev.is_coinbase() as u8);
-            out.extend_from_slice(&(o.script_pubkey.len() as u32).to_le_bytes());
-            out.extend_from_slice(&o.script_pubkey);
-            n += 1;
+    for tx in txs {
+        if !tx.is_coinbase() {
+            for i in &tx.inputs {
+                let txid = &i.prevout.txid;
+                let (value, script, made_at, coinbase) = match recent.as_deref().and_then(|r| r.txs.get(txid)) {
+                    Some((at, outs)) => {
+                        let o = outs.get(i.prevout.vout as usize)?;
+                        (o.value, o.script_pubkey.clone(), *at, false)
+                    }
+                    None => {
+                        let (prev, at) = lookup(txid)?;
+                        let o = prev.outputs.get(i.prevout.vout as usize)?;
+                        (o.value, o.script_pubkey.clone(), at, prev.is_coinbase())
+                    }
+                };
+                out.extend_from_slice(&txid.0);
+                out.extend_from_slice(&i.prevout.vout.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+                out.extend_from_slice(&made_at.to_le_bytes());
+                out.push(coinbase as u8);
+                out.extend_from_slice(&(script.len() as u32).to_le_bytes());
+                out.extend_from_slice(&script);
+                n += 1;
+            }
+        }
+        if let Some(r) = recent.as_deref_mut().filter(|_| !tx.is_coinbase()) {
+            r.add(tx.txid, h, tx.outputs.clone());
         }
     }
     let mut rec = n.to_le_bytes().to_vec();
     rec.extend(out);
     Some(rec)
+}
+
+/// The outputs of the transactions a [`Units`] walk passed most recently (at most RECENT_TXS), by txid.
+#[derive(Default)]
+struct Recent {
+    txs: std::collections::HashMap<arcade_chain::Hash256, (u32, Vec<arcade_chain::TxOut>)>,
+    order: std::collections::VecDeque<arcade_chain::Hash256>,
+}
+
+/// About 100-200 MB at most: on Pepecoin a few days of blocks, which most spends come from.
+const RECENT_TXS: usize = 500_000;
+
+impl Recent {
+    fn add(&mut self, txid: arcade_chain::Hash256, h: u32, outs: Vec<arcade_chain::TxOut>) {
+        if self.txs.insert(txid, (h, outs)).is_none() {
+            self.order.push_back(txid);
+        }
+        while self.order.len() > RECENT_TXS {
+            if let Some(old) = self.order.pop_front() {
+                self.txs.remove(&old);
+            }
+        }
+    }
+}
+
+/// A family's units read one after another, heights going up (measuring, a root, a sealing run). For the coins family
+/// the walk keeps what it passed: a spend of a coin made a little earlier needs no store read, and above all no
+/// unsealing of the block that made it once the blocks are sealed (2026-11-28: node 9 sealed about 1,000 heights of
+/// Pepecoin coins in 7 minutes that way, a whole old block opened for each input). Another height than the next one
+/// starts the walk over.
+pub struct Units<'a> {
+    node: &'a Node,
+    p: &'a ChainParams,
+    family: u8,
+    next: Option<u32>,
+    recent: Recent,
+    heights: std::collections::HashMap<u32, Option<u32>>,
+}
+
+impl<'a> Units<'a> {
+    pub fn new(node: &'a Node, p: &'a ChainParams, family: u8) -> Self {
+        Units { node, p, family, next: None, recent: Recent::default(), heights: Default::default() }
+    }
+
+    pub fn get(&mut self, h: u32) -> Option<Vec<u8>> {
+        if self.family != segment::FAMILY_COINS {
+            return unit_bytes(self.node, self.p, self.family, h);
+        }
+        if self.next != Some(h) {
+            self.recent = Recent::default();
+        }
+        self.next = None;
+        let (node, p) = (self.node, self.p);
+        let block = arcade_chain::Block::parse_with(&block_bytes(node, p, h)?, &p.format).ok()?;
+        if self.heights.len() > 200_000 {
+            self.heights.clear();
+        }
+        let heights = &mut self.heights;
+        let mut lookup = |txid: &arcade_chain::Hash256| {
+            let (raw, b) = node.chain.tx_raw(p, txid).ok()??;
+            let prev = arcade_chain::Tx::parse_with(&raw, &p.format).ok()?;
+            let at = *heights.entry(b).or_insert_with(|| node.chain.block_height_of(p.chain_no, b).ok().flatten());
+            Some((prev, at?))
+        };
+        let rec = coins_record_from(&block.txs, h, Some(&mut self.recent), &mut lookup)?;
+        self.next = Some(h + 1);
+        Some(rec)
+    }
 }
 
 /// The index families, with the indexer each comes from (the riders come with ord's).
@@ -266,7 +358,7 @@ pub fn index_family(index: &str) -> Option<u8> {
 /// Of a family's journals on a chain: the index's first height and the last height journaled,
 /// when they run here from the index's start (an index taken in as a copy has no journals for
 /// the heights before; its family isn't offered or sealed).
-fn journal_span(node: &Node, p: &ChainParams, family: u8) -> Option<(u32, u32)> {
+pub(crate) fn journal_span(node: &Node, p: &ChainParams, family: u8) -> Option<(u32, u32)> {
     let (_, name) = JOURNALED.iter().find(|(f, _)| *f == family)?;
     let start = node.chain.indexer_start(p, name)?;
     let from = node.chain.journal_from(p.chain_no, family).ok()??;
@@ -304,6 +396,7 @@ pub fn families(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
     } else {
         // The coins each block spends: from the blocks, on every coin kept here.
         v.push(segment::FAMILY_COINS);
+        // The index journals kept here.
         v.extend(JOURNALED.iter().map(|(f, _)| *f).filter(|f| segment::family_at(net, *f, at) && journal_span(node, p, *f).is_some()));
     }
     v
@@ -340,8 +433,8 @@ fn tip_of(node: &Node, p: &ChainParams) -> u32 {
 
 /// Measure the ranges of a family of `p` not measured yet, up to `SETTLED` below its tip (and
 /// for an index, no further than it has journaled), a few at a time: every unit is read once.
-/// Whether some are left.
-fn measure(node: &Node, p: &ChainParams, family: u8, most: usize) -> bool {
+/// Whether some are left. Stops at `until` (mid-range too: the next call goes on where this one stopped).
+fn measure_until(node: &Node, p: &ChainParams, family: u8, most: usize, until: Option<Instant>) -> bool {
     let tip = tip_of(node, p);
     let mut settled = tip.saturating_sub(SETTLED) as u64;
     // Blocks, the coins they spend and the ARCADE chain's blobs are made from the chain itself: as far as it is settled.
@@ -351,21 +444,115 @@ fn measure(node: &Node, p: &ChainParams, family: u8, most: usize) -> bool {
         let Some((_, to)) = journal_span(node, p, family) else { return false };
         settled = settled.min(to as u64);
     }
-    for _ in 0..most {
-        let i = CUTS.lock().unwrap().entry((p.chain_no, family)).or_default().ranges.len() as u64;
+    // Read outside the lock (the fraud watch and the status read the cuts meanwhile); kept only if nobody else
+    // measured this family in between.
+    let (done, part) = {
+        let mut cuts = CUTS.lock().unwrap();
+        let cut = cuts.entry((p.chain_no, family)).or_default();
+        (cut.ranges.len() as u64, cut.part)
+    };
+    // Ranges measured before (a restart): their sums are kept beside the roots (S2 in the 2026-11-27 scan; until then
+    // every restart read each family of each earning chain again from block 0 just to add up sizes).
+    let jstart = journal_start(node, p, family);
+    let mut kept = Vec::new();
+    if part.is_none() {
+        loop {
+            let i = done + kept.len() as u64;
+            let last = i * RANGE + RANGE - 1;
+            if last > settled {
+                break;
+            }
+            match last_id(node, p, last).and_then(|id| kept_sum(node, p, family, i, jstart, &id)) {
+                Some(sum) => kept.push(sum),
+                None => break,
+            }
+        }
+    }
+    let from = done + kept.len() as u64;
+    let mut units = Units::new(node, p, family);
+    let t = tally(from, part, settled, most, until, |h| units.get(h as u32).map(|b| b.len() as u64));
+    for (k, sum) in t.ranges.iter().enumerate() {
+        let i = from + k as u64;
+        if let Some(id) = last_id(node, p, i * RANGE + RANGE - 1) {
+            keep_sum(node, p, family, i, jstart, &id, *sum);
+        }
+    }
+    let mut cuts = CUTS.lock().unwrap();
+    let cut = cuts.entry((p.chain_no, family)).or_default();
+    if cut.ranges.len() as u64 == done && cut.part == part {
+        cut.ranges.extend(&kept);
+        cut.ranges.extend(&t.ranges);
+        cut.part = t.part;
+    }
+    t.more
+}
+
+/// Where a family's units start being real records: an index journal's first height (records before it are the empty
+/// record), 0 for the families made from the chain. Part of a kept sum's key, so an index installed again from
+/// another height is measured again.
+fn journal_start(node: &Node, p: &ChainParams, family: u8) -> u32 {
+    if matches!(family, segment::FAMILY_BLOCKS | segment::FAMILY_COINS | segment::FAMILY_BLOBS | segment::FAMILY_BLOBS_TEMP) {
+        return 0;
+    }
+    journal_span(node, p, family).map(|s| s.0).unwrap_or(0)
+}
+
+fn sum_key(p: &ChainParams, family: u8, range: u64, jstart: u32, id: &str) -> Vec<u8> {
+    format!("segsum:{}:{family}:{range}:{jstart}:{id}", p.chain_no).into_bytes()
+}
+
+/// A range's measured bytes, kept under the id of its last block (another chain there: measured again).
+fn kept_sum(node: &Node, p: &ChainParams, family: u8, range: u64, jstart: u32, id: &str) -> Option<u64> {
+    let raw = node.app.store.read(|r| r.get(arcade_app::META, &sum_key(p, family, range, jstart, id))).ok()??;
+    Some(u64::from_le_bytes(raw.as_slice().try_into().ok()?))
+}
+
+fn keep_sum(node: &Node, p: &ChainParams, family: u8, range: u64, jstart: u32, id: &str, sum: u64) {
+    let _ = node.app.store.write(|w| w.put(arcade_app::META, &sum_key(p, family, range, jstart, id), &sum.to_le_bytes()));
+}
+
+/// What one measuring call added up: whole ranges, the range it stopped in (next height, bytes so far), and whether
+/// some are left.
+#[derive(Debug, PartialEq)]
+struct Tally {
+    ranges: Vec<u64>,
+    part: Option<(u64, u64)>,
+    more: bool,
+}
+
+/// Unit sizes added up from range `done` on (or from `part` within it), at most `most` ranges, none past `settled`,
+/// stopping at `until`. `size` is a unit's bytes (None: not here, so nothing past it is measured now).
+fn tally(done: u64, part: Option<(u64, u64)>, settled: u64, most: usize, until: Option<Instant>, mut size: impl FnMut(u64) -> Option<u64>) -> Tally {
+    let mut out = Tally { ranges: Vec::new(), part, more: true };
+    for i in done..done.saturating_add(most as u64) {
         let last = i * RANGE + RANGE - 1;
         if last > settled {
-            return false;
+            out.more = false;
+            return out;
         }
-        let mut sum = 0u64;
-        for h in i * RANGE..=last {
-            let Some(b) = unit_bytes(node, p, family, h as u32) else { return false };
-            sum += b.len() as u64;
+        let (mut h, mut sum) = out.part.filter(|(h, _)| (i * RANGE..=last).contains(h)).unwrap_or((i * RANGE, 0));
+        while h <= last {
+            if until.is_some_and(|u| Instant::now() >= u) {
+                out.part = Some((h, sum));
+                return out;
+            }
+            let Some(b) = size(h) else {
+                out.part = Some((h, sum));
+                out.more = false;
+                return out;
+            };
+            sum += b;
+            h += 1;
         }
-        CUTS.lock().unwrap().entry((p.chain_no, family)).or_default().ranges.push(sum);
+        out.ranges.push(sum);
+        out.part = None;
     }
-    true
+    out
 }
+
+/// A catalog round's measuring time, shared by the families with ranges left (S1 in the 2026-11-27 scan: 50 ranges a
+/// family in one round kept the round, and the sealing after it, waiting for over 25 minutes on a hard disk).
+const MEASURE_BUDGET: Duration = Duration::from_secs(2);
 
 /// The segments a family of `p` is cut into so far, by the catalog's size.
 pub fn spans(c: u16, family: u8, full: u64) -> Vec<Span> {
@@ -392,8 +579,9 @@ pub fn root_of(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64) 
     let mut sizes = Vec::with_capacity((last - first + 1) as usize);
     let mut r = Rooter::new();
     let mut slice = std::time::Instant::now();
+    let mut units = Units::new(node, p, family);
     for h in first..=last {
-        let u = unit_bytes(node, p, family, h as u32)?;
+        let u = units.get(h as u32)?;
         sizes.push(u.len() as u64);
         r.push(&u);
         // A short rest every MAKE_SLICE: reading the units takes locks link threads wait on (the ARCADE chain's own,
@@ -459,10 +647,65 @@ pub fn kept(node: &Node, net: &Net, height: u64) -> Vec<&'static ChainParams> {
         .collect()
 }
 
+/// One round of the "arc catalog" thread: sealing starts first (on its own thread: it doesn't use the measured cuts,
+/// seal_work), then the round measures within its time, attests and offers. 2026-11-27: with measuring first, an
+/// ARCADE chain installed at runtime sealed nothing for 25+ minutes while the first round measured.
+///
+/// While a chain installs (install_holding), neither sealing nor measuring starts: both read the disks
+/// hard, and an install comes first (S3 in the 2026-11-27 scan: load 70 on 8 cores, a timed install past its limit).
+/// A sealing run under way stops at its next batch. The round still attests and offers what it has.
+pub fn catalog_round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64) {
+    let hold = install_holding(node);
+    STATE.lock().unwrap().install = hold.map(|p| p.name.to_string());
+    seal_then_measure(hold.is_some(), || auto_seal_with(node, net, catalog, height, true), |measuring| round(node, net, catalog, weight, height, measuring));
+}
+
+/// The chain whose install holds sealing back (crate::chains::install_hold). The ARCADE chain only while it is really
+/// behind: "caught up" drops for a moment at each new block a peer tells of, and a run stopped each time would barely
+/// seal (crate::arcsvc::answers, caught up or a moment ago).
+fn install_holding(node: &Node) -> Option<&'static ChainParams> {
+    crate::chains::install_hold(node).filter(|(_, h)| *h != crate::chains::Hold::Arcade || crate::arcsvc::answers().is_none()).map(|h| h.0).or_else(|| extras_building(node))
+}
+
+/// How far an index may be behind its chain's tip and still count as caught up (a few blocks arrive while it folds).
+const EXTRAS_SLACK: u32 = 100;
+
+/// A kept coin whose indexes are still being built (in bulk, or catching up to its tip): sealing and measuring wait
+/// for them too, not only for its blocks. 2026-11-28: with Earn really on, node 9 sealed and pruned Pepecoin blocks
+/// from the moment the blocks were in, and its ord build, reading old transactions back by unsealing them while
+/// sealing took every core, fell to one block a second (the same build without sealing: every extra in 3.05 h).
+fn extras_building(node: &Node) -> Option<&'static ChainParams> {
+    let mut ps: Vec<&'static ChainParams> = node.extra.lock().unwrap().values().filter(|r| !r.paused.load(std::sync::atomic::Ordering::Relaxed)).map(|r| r.params).collect();
+    if crate::homeinst::installed() {
+        ps.push(node.params);
+    }
+    ps.into_iter().find(|p| {
+        let c = p.chain_no;
+        if crate::ixinitsvc::building(c) {
+            return true;
+        }
+        let tip = node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0);
+        node.chain.indexers_for(c).iter().any(|ix| behind(node.chain.indexed_to(c, ix).ok().flatten(), tip))
+    })
+}
+
+/// Whether an index folded in to `at` (None: not started, so nothing to wait for) is behind a tip at `tip`.
+fn behind(at: Option<u32>, tip: u32) -> bool {
+    at.is_some_and(|at| at.saturating_add(EXTRAS_SLACK) < tip)
+}
+
+/// A catalog round's order: sealing first, then the round (measuring too, unless `held` by an install).
+fn seal_then_measure(held: bool, seal: impl FnOnce(), round: impl FnOnce(bool)) {
+    if !held {
+        seal();
+    }
+    round(!held);
+}
+
 /// One round: measure, then offer the next segment of each kept chain nobody offered, and
 /// attest every waiting entry this arcade made the same root for. `catalog` is the chain's
 /// now; `weight` this arcade's draw weight; `height` the next block's.
-pub fn round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64) {
+pub fn round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64, measuring_on: bool) {
     let me = node.identity.verifying_key().to_bytes();
     // Items the chain is past: an entry for heights already listed or no longer next, an
     // attestation of an entry that no longer waits (and isn't waiting here either).
@@ -476,41 +719,54 @@ pub fn round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64
         .collect();
     forget(&stale);
     let mut more = false;
-    for p in kept(node, net, height) {
-        for family in families(node, p, net, height) {
-            more |= measure(node, p, family, 50);
-            if weight == 0 {
-                continue;
-            }
-            // Attest what matches our own root.
-            for (id, cand) in catalog.all_waiting() {
-                let e = &cand.entry;
-                if e.chain != p.key || e.family != family || cand.behind.contains(&me) {
-                    continue;
-                }
-                // Never behind two entries for the same heights.
-                if catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first && o.behind.contains(&me)) {
-                    continue;
-                }
-                if root_of(node, p, family, e.first, e.last) == Some((e.bytes, e.root)) {
-                    let mut a = Attest { segment: *id, attester: me, sig: [0; 64] };
-                    a.sig = block::sign(&node.identity, &a.message(net));
-                    add(Item::Attest(a));
-                }
-            }
-            // Offer the next segment when nobody has.
-            let next = catalog.next(p.key, family);
-            if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == next) {
-                continue;
-            }
-            let Some(span) = spans(p.chain_no, family, catalog.segment_bytes()).into_iter().find(|s| s.first == next) else { continue };
-            let Some((bytes, root)) = root_of(node, p, family, span.first, span.last) else { continue };
-            let mut e = CatalogEntry { chain: p.key.to_string(), family, first: span.first, last: span.last, bytes, manifest: [0; 32], root, poster: me, sig: [0; 64] };
-            e.sig = block::sign(&node.identity, &e.message(net));
-            add(Item::CatalogEntry(e));
+    let mut measuring = None;
+    // Only chains this arcade earns on (and the ARCADE chain itself): measuring a family reads every unit's bytes from
+    // block 0, again after every start (the cuts are kept in memory only), which on a large chain kept on a hard disk
+    // (Bitcoin, 2 TB) keeps the disk busy for hours and starves every other chain's sync. Earn ARCADE switched off for
+    // a chain means it is neither measured, offered nor attested here.
+    let todo: Vec<(&'static ChainParams, u8)> =
+        kept(node, net, height).into_iter().filter(|p| crate::arcsvc::runs(p) || earn_on(node, p.key)).flat_map(|p| families(node, p, net, height).into_iter().map(move |f| (p, f))).collect();
+    // The round's measuring time, shared: each family gets an even share of what is left, so time a caught-up family
+    // doesn't use goes to the ones after it.
+    let end = Instant::now() + MEASURE_BUDGET;
+    for (k, &(p, family)) in todo.iter().enumerate() {
+        let share = end.saturating_duration_since(Instant::now()) / (todo.len() - k) as u32;
+        if measuring_on && measure_until(node, p, family, usize::MAX, Some(Instant::now() + share)) {
+            more = true;
+            measuring.get_or_insert_with(|| format!("{} {}", p.name, family_name(family)));
         }
+        if weight == 0 {
+            continue;
+        }
+        // Attest what matches our own root.
+        for (id, cand) in catalog.all_waiting() {
+            let e = &cand.entry;
+            if e.chain != p.key || e.family != family || cand.behind.contains(&me) {
+                continue;
+            }
+            // Never behind two entries for the same heights.
+            if catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first && o.behind.contains(&me)) {
+                continue;
+            }
+            if root_of(node, p, family, e.first, e.last) == Some((e.bytes, e.root)) {
+                let mut a = Attest { segment: *id, attester: me, sig: [0; 64] };
+                a.sig = block::sign(&node.identity, &a.message(net));
+                add(Item::Attest(a));
+            }
+        }
+        // Offer the next segment when nobody has.
+        let next = catalog.next(p.key, family);
+        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == next) {
+            continue;
+        }
+        let Some(span) = spans(p.chain_no, family, catalog.segment_bytes()).into_iter().find(|s| s.first == next) else { continue };
+        let Some((bytes, root)) = root_of(node, p, family, span.first, span.last) else { continue };
+        let mut e = CatalogEntry { chain: p.key.to_string(), family, first: span.first, last: span.last, bytes, manifest: [0; 32], root, poster: me, sig: [0; 64] };
+        e.sig = block::sign(&node.identity, &e.message(net));
+        add(Item::CatalogEntry(e));
     }
     BUSY.store(more, std::sync::atomic::Ordering::Relaxed);
+    STATE.lock().unwrap().measuring = measuring;
 }
 
 /// Bytes free on the disk holding `path` (unknown on Windows: sealing doesn't wait for space there yet).
@@ -537,6 +793,101 @@ pub fn seal_note() -> String {
     SEAL_NOTE.lock().unwrap().clone()
 }
 
+/// What the automatic sealer found at its last round, for the state code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sealer {
+    /// No round yet.
+    NotYet,
+    /// Nothing settled is left to seal.
+    CaughtUp,
+    /// Work is left: the next round's run goes on with it.
+    Queued,
+    /// Waiting for disk space (SEAL_NOTE says where).
+    Space,
+    /// The last run failed (SEAL_NOTE says why); the next round tries again.
+    Failed,
+}
+
+/// The sealer's last finding, the family the catalog round was measuring when its time ran out, and the chain whose
+/// install holds sealing and measuring back.
+struct State {
+    sealer: Sealer,
+    measuring: Option<String>,
+    install: Option<String>,
+    /// Coins kept here in full with Earn ARCADE switched off (their names): the sealer skips them, so "caught up"
+    /// alone would read as if they were sealed.
+    off: Vec<String>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { sealer: Sealer::NotYet, measuring: None, install: None, off: Vec::new() });
+
+/// A fresh start (the ARCADE chain started or was installed again): nothing found yet.
+pub fn reset_state() {
+    *STATE.lock().unwrap() = State { sealer: Sealer::NotYet, measuring: None, install: None, off: Vec::new() };
+}
+
+/// Earn ARCADE's state as a stable code and a sentence (shown by arc.earn, arc.sealing and arc.replicas), so a person
+/// or an agent can tell working from waiting from stuck with one call. Fields are added, never renamed.
+pub fn earn_state() -> serde_json::Value {
+    let (sealer, measuring, install, off) = {
+        let st = STATE.lock().unwrap();
+        (st.sealer, st.measuring.clone(), st.install.clone(), st.off.clone())
+    };
+    let busy = crate::arcseal::sealing().map(|b| b.0);
+    let (code, mut why) = state_of(busy.as_deref(), install.as_deref(), sealer, measuring.as_deref(), &seal_note());
+    if code == "idle" {
+        if let Some(n) = off_note(&off) {
+            why = format!("{why} ({n})");
+        }
+    }
+    serde_json::json!({"code": code, "why": why, "measuring": measuring.is_some(), "waiting_for": install, "earn_off": off})
+}
+
+/// [`earn_state`] for one coin (arc.earn): with Earn ARCADE switched off for it, that is its state, whatever the sealer
+/// is doing for the others ("caught up" read as if it were sealed; 2026-11-28, a test run left it off and waited hours).
+pub fn earn_state_for(on: bool, name: &str) -> serde_json::Value {
+    let mut v = earn_state();
+    if !on {
+        v["code"] = "earn_off".into();
+        v["why"] = format!("Earn ARCADE is off for {name}: none of it is sealed or measured (arc.earn with on: true switches it on)").into();
+    }
+    v
+}
+
+/// The coins kept in full with Earn ARCADE off, as a note beside "caught up" (None: none).
+fn off_note(off: &[String]) -> Option<String> {
+    match off {
+        [] => None,
+        [one] => Some(format!("Earn ARCADE is off for {one}: it isn't sealed")),
+        _ => Some(format!("Earn ARCADE is off for {}: they aren't sealed", off.join(", "))),
+    }
+}
+
+/// The state code from its parts: the sealing run under way (its label), the chain whose install holds sealing back,
+/// the sealer's last finding, the family still being measured, and the sealer's note. In this order: sealing,
+/// waiting_install, waiting_space, seal_failed, queued, measuring, starting, idle.
+fn state_of(sealing: Option<&str>, install: Option<&str>, sealer: Sealer, measuring: Option<&str>, note: &str) -> (&'static str, String) {
+    if let Some(what) = sealing {
+        return ("sealing", format!("sealing {what}"));
+    }
+    if let Some(name) = install {
+        return ("waiting_install", format!("waiting for {name} to finish installing or building its indexes (or catching up): installs and index builds come first, then sealing and measuring"));
+    }
+    match sealer {
+        Sealer::Space => return ("waiting_space", note.to_string()),
+        Sealer::Failed => return ("seal_failed", format!("{note}; tried again at the next round")),
+        Sealer::Queued => return ("queued", "more is settled to seal: the next round's run goes on with it (within a minute)".into()),
+        Sealer::NotYet | Sealer::CaughtUp => {}
+    }
+    if let Some(what) = measuring {
+        return ("measuring", format!("measuring the catalog's ranges of {what} (a little every round, before segments can be offered)"));
+    }
+    if sealer == Sealer::NotYet {
+        return ("starting", "the first catalog round hasn't run yet".into());
+    }
+    ("idle", "caught up: nothing settled is left to seal or measure".into())
+}
+
 // ---------------- Earn ARCADE (docs/ARCADECHAIN.md §14.17) ----------------
 
 fn earn_key(chain: &str) -> Vec<u8> {
@@ -547,6 +898,12 @@ fn earn_key(chain: &str) -> Vec<u8> {
 /// earn on by default for every chain we keep"); off only when the operator switched it off.
 pub fn earn_on(node: &Node, chain: &str) -> bool {
     node.app.store.read(|r| r.get(arcade_app::META, &earn_key(chain))).ok().flatten().is_none_or(|v| v == b"1")
+}
+
+/// chains.remove: the coin's Earn ARCADE switch goes with it, so installing it again starts at the default (on). A
+/// switch left off by an earlier install had a new one wait for sealing that never started (2026-11-28).
+pub fn forget_earn(node: &Node, chain: &str) {
+    let _ = node.app.store.write(|w| w.del(arcade_app::META, &earn_key(chain)));
 }
 
 pub fn set_earn(node: &Node, chain: &str, on: bool) -> Result<(), String> {
@@ -565,37 +922,72 @@ const FREE_FLOOR: u64 = 2_000_000_000;
 /// and the segment becomes a replica to register. Blocks first, then each index, per coin; one run at a time, in the
 /// background.
 pub fn auto_seal(node: &Node, net: &Net, catalog: &Catalog, height: u64) {
+    auto_seal_with(node, net, catalog, height, false);
+}
+
+/// [`auto_seal`]; `yield_to_installs`: the run stops at its next batch once a chain is installing (the catalog
+/// round's; the genesis list's sealing goes on regardless, its window closes).
+fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_to_installs: bool) {
     if crate::arcseal::sealing().is_some() {
         return;
     }
     // Every chain and family with work this round, each in turn: the ARCADE chain has newly settled blocks almost
     // every round, and taking only the first with work starved the families after it.
-    let work: Vec<(&'static ChainParams, u8)> = kept(node, net, height)
+    let kept_here = kept(node, net, height);
+    STATE.lock().unwrap().off = kept_here.iter().filter(|p| !crate::arcsvc::runs(p) && !earn_on(node, p.key)).map(|p| p.name.to_string()).collect();
+    let work: Vec<(&'static ChainParams, u8)> = kept_here
         .into_iter()
         .filter(|p| crate::arcsvc::runs(p) || earn_on(node, p.key))
         .flat_map(|p| families(node, p, net, height).into_iter().filter(|f| seal_work(node, net, p, *f).is_some_and(|(next, settled)| next <= settled)).map(move |f| (p, f)))
         .collect();
+    let work = coins_first(work, |p| p.key);
     let Some(&(p0, f0)) = work.first() else {
         *SEAL_NOTE.lock().unwrap() = String::new();
+        STATE.lock().unwrap().sealer = Sealer::CaughtUp;
         return;
     };
     if free_bytes(&node.home.join("arc")).is_some_and(|f| f < FREE_FLOOR) {
         *SEAL_NOTE.lock().unwrap() = format!("waiting for disk space to seal {} {}", p0.name, family_name(f0));
+        STATE.lock().unwrap().sealer = Sealer::Space;
         return;
     }
     *SEAL_NOTE.lock().unwrap() = String::new();
+    STATE.lock().unwrap().sealer = Sealer::Queued;
     let (n, net, full) = (node.self_arc(), *net, catalog.segment_bytes());
     crate::arcseal::set_sealing(Some((format!("{} {}", p0.key, family_name(f0)), 0, 0)));
     let _ = std::thread::Builder::new().name("arc sealing".into()).spawn(move || {
         // Sealing takes every core; chain sync and the rest come first.
         crate::rulecheck::lowest_priority();
+        let mut after = Sealer::CaughtUp;
+        // Coins whose coins family isn't caught up this run: their blocks wait (coins_first).
+        let mut coins_behind: Vec<&str> = Vec::new();
         for (p, family) in work {
             let what = family_name(family);
-            if let Err(why) = seal_on(&n, &net, p, family, full) {
-                eprintln!("arc: sealing {} {what}: {why}", p.key);
-                *SEAL_NOTE.lock().unwrap() = format!("sealing {} {what} failed: {why}", p.name);
+            if family == segment::FAMILY_BLOCKS && coins_behind.contains(&p.key) {
+                if after != Sealer::Failed {
+                    after = Sealer::Queued;
+                }
+                continue;
+            }
+            match seal_on(&n, &net, p, family, full, yield_to_installs) {
+                Ok(true) => {}
+                // More left (time up, or an install came first); a failure stays shown.
+                Ok(false) => {
+                    if family == segment::FAMILY_COINS {
+                        coins_behind.push(p.key);
+                    }
+                    if after != Sealer::Failed {
+                        after = Sealer::Queued;
+                    }
+                }
+                Err(why) => {
+                    eprintln!("arc: sealing {} {what}: {why}", p.key);
+                    *SEAL_NOTE.lock().unwrap() = format!("sealing {} {what} failed: {why}", p.name);
+                    after = Sealer::Failed;
+                }
             }
         }
+        STATE.lock().unwrap().sealer = after;
         crate::arcseal::set_sealing(None);
     });
 }
@@ -616,24 +1008,49 @@ fn seal_work(node: &Node, net: &Net, p: &ChainParams, family: u8) -> Option<(u64
     Some((next, settled))
 }
 
+/// A round's sealing order: each coin's coins family just before its blocks (the run then seals its blocks only once
+/// its coins are caught up). Sealing blocks prunes their plain copies, and from then on each coin a block spends is
+/// read by unsealing the whole old block that made it: made from the plain blocks first, the coins family took
+/// minutes where it took hours (2026-11-28). A failed coins run doesn't hold the blocks back (it isn't "behind").
+fn coins_first<T: Copy, K: PartialEq>(mut work: Vec<(T, u8)>, key: impl Fn(T) -> K) -> Vec<(T, u8)> {
+    let mut i = 0;
+    while i < work.len() {
+        if work[i].1 == segment::FAMILY_BLOCKS {
+            let k = key(work[i].0);
+            if let Some(j) = (i + 1..work.len()).find(|&j| key(work[j].0) == k && work[j].1 == segment::FAMILY_COINS) {
+                let c = work.remove(j);
+                work.insert(i, c);
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    work
+}
+
 /// Units the sealing run takes at a time before it saves where it is.
 const SEAL_BATCH: u64 = 1_000;
 
 /// Seal what is settled of a family into its open segment, closing segments as ranges fill them, until it's caught up
-/// (or a few minutes have passed: the next round goes on).
-fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u64) -> Result<(), String> {
+/// (or a few minutes have passed: the next round goes on). Whether it caught up.
+fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u64, yield_to_installs: bool) -> Result<bool, String> {
     let me = node.identity.verifying_key().to_bytes();
     let what = family_name(family);
     let t0 = std::time::Instant::now();
+    let mut walk = Units::new(node, p, family);
     let prune = |first: u64, last: u64| {
         prune_closed(node, p, family, first, last);
     };
     while t0.elapsed().as_secs() < 300 {
+        // A chain began installing: it comes first (the next round, after it, goes on from here).
+        if yield_to_installs && install_holding(node).is_some() {
+            return Ok(false);
+        }
         // A close whose folder move didn't go (Windows refused it): finished first, then its plain copies go.
         if let Some(r) = crate::arcseal::recover(node, net, p.key, family)? {
             prune(r.first, r.last);
         }
-        let Some((next, settled)) = seal_work(node, net, p, family).filter(|(n, s)| n <= s) else { return Ok(()) };
+        let Some((next, settled)) = seal_work(node, net, p, family).filter(|(n, s)| n <= s) else { return Ok(true) };
         let closed = crate::arcseal::replicas(node, net).iter().filter(|r| r.chain == p.key && r.family == family).map(|r| r.last + 1).max().unwrap_or(0).max(crate::fogkeep::released_end(p.key, family));
         let mut open = crate::arcseal::Open::start(node, net, p.key, family, closed)?;
         // A segment that ended at its range's end but whose close didn't go: closed again before anything is added.
@@ -644,10 +1061,10 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
         // No further than the end of the range `next` is in: a segment can only end there.
         let range_end = next - next % RANGE + RANGE - 1;
         let to = settled.min(range_end).min(next + SEAL_BATCH - 1);
-        crate::arcseal::set_sealing(Some((format!("{} {what} {next}..={to}", p.key), 0, to - next + 1)));
+        crate::arcseal::set_sealing_at(format!("{} {what} {next}..={to}", p.key), 0, to - next + 1, (p.key.to_string(), family, next, to));
         let mut units = Vec::with_capacity((to - next + 1) as usize);
         for h in next..=to {
-            units.push(unit_bytes(node, p, family, h as u32).ok_or_else(|| format!("{} {what} {h} isn't here", p.name))?);
+            units.push(walk.get(h as u32).ok_or_else(|| format!("{} {what} {h} isn't here", p.name))?);
         }
         open.append(&me, &units)?;
         let t1 = std::time::Instant::now();
@@ -655,7 +1072,7 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
             eprintln!("arc: sealed {} {what} {}..={} ({} leaves, {} bytes), block by block; closed in {:.1} s, then its plain copy pruned", r.chain, r.first, r.last, r.leaves, r.bytes, t1.elapsed().as_secs_f64());
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// After sealing into an open segment: when its range ended (`range_ended`) with a full segment's bytes in, close it,
@@ -723,6 +1140,34 @@ pub fn family_progress(node: &Node, net: &Net, p: &ChainParams, family: u8) -> (
     (open.unwrap_or(closed).max(closed), tip_of(node, p) as u64 + 1)
 }
 
+/// A family's bytes below height `to` and its bytes in all, as the catalog has measured them so far (its ranges, plus
+/// the range part way measured): what a sealing bar weighs by, so an empty family (a ledger with nothing in it)
+/// doesn't count as much as the blocks (2026-11-28: the bar read 86% with the blocks and the ord index a third done).
+pub fn family_bytes(p: &ChainParams, family: u8, to: u64) -> (u64, u64) {
+    let cuts = CUTS.lock().unwrap();
+    let Some(cut) = cuts.get(&(p.chain_no, family)) else { return (0, 0) };
+    bytes_below(&cut.ranges, cut.part, to)
+}
+
+fn bytes_below(ranges: &[u64], part: Option<(u64, u64)>, to: u64) -> (u64, u64) {
+    let (mut below, mut all) = (0u64, 0u64);
+    for (i, &b) in ranges.iter().enumerate() {
+        let first = i as u64 * RANGE;
+        all += b;
+        below += if to >= first + RANGE { b } else if to > first { (b as u128 * (to - first) as u128 / RANGE as u128) as u64 } else { 0 };
+    }
+    if let Some((next, b)) = part {
+        let first = ranges.len() as u64 * RANGE;
+        all += b;
+        if to >= next {
+            below += b;
+        } else if to > first && next > first {
+            below += (b as u128 * (to - first) as u128 / (next - first) as u128) as u64;
+        }
+    }
+    (below.min(all), all)
+}
+
 /// When each sealed replica waiting to register was first seen here (for the batch's timing).
 static CANDIDATES: Mutex<BTreeMap<Hash, std::time::Instant>> = Mutex::new(BTreeMap::new());
 /// A batch goes in once no new sealed replica has come for this long (so segments closing one
@@ -735,6 +1180,11 @@ const QUIET_MAX: std::time::Duration = std::time::Duration::from_secs(1_800);
 /// `CHALLENGE_DELAY` after the commit's is in, its proof. At most one batch an audit period.
 /// Paid to this arcade's wallet on the chain.
 pub fn register(node: &Node, net: &Net, p: &ChainParams, reg: &Registry, tip: u64) {
+    // Test arcades (timed installs that are deleted afterwards) seal but never register: a registered replica that
+    // is gone would miss its audits on the real ARCADE chain.
+    if std::env::var("ARCADE_NO_REGISTER").is_ok_and(|v| v == "1") {
+        return;
+    }
     use arcade_arc::params::{ANSWER_WINDOW, CHALLENGE_DELAY};
     let me = node.identity.verifying_key().to_bytes();
     let Some(payout) = payout_of(node, net, p) else { return };
@@ -843,6 +1293,71 @@ mod tests {
     }
 
     #[test]
+    fn an_index_behind_its_tip_holds_sealing() {
+        assert!(behind(Some(800_206), 1_312_661), "node 9's ord, 2026-11-28");
+        assert!(!behind(Some(1_312_600), 1_312_661), "a few blocks behind is caught up");
+        assert!(!behind(None, 1_312_661), "an index not started holds nothing");
+        assert!(!behind(Some(5), 50));
+    }
+
+    #[test]
+    fn a_sealing_bar_weighs_families_by_their_bytes() {
+        // Two ranges measured (100 and 300 bytes) and a third part way (50 bytes to half of it).
+        let part = Some((2 * RANGE + RANGE / 2, 50));
+        assert_eq!(bytes_below(&[100, 300], part, 0), (0, 450));
+        assert_eq!(bytes_below(&[100, 300], part, RANGE), (100, 450));
+        assert_eq!(bytes_below(&[100, 300], part, RANGE + RANGE / 2), (250, 450));
+        assert_eq!(bytes_below(&[100, 300], part, 2 * RANGE + RANGE / 4), (425, 450));
+        assert_eq!(bytes_below(&[100, 300], part, 10 * RANGE), (450, 450));
+        // An empty family weighs nothing, sealed or not.
+        assert_eq!(bytes_below(&[0, 0], None, 5 * RANGE), (0, 0));
+    }
+
+    #[test]
+    fn coins_go_before_their_blocks() {
+        use segment::{FAMILY_BLOCKS as B, FAMILY_COINS as C};
+        let j = arcade_chaindb::journal::ORD;
+        assert_eq!(coins_first(vec![("pep", B), ("pep", C), ("pep", j), ("arc", B), ("doge", B), ("doge", C)], |k| k), vec![("pep", C), ("pep", B), ("pep", j), ("arc", B), ("doge", C), ("doge", B)]);
+        assert_eq!(coins_first(vec![("pep", B), ("pep", j)], |k| k), vec![("pep", B), ("pep", j)], "caught-up coins: blocks as before");
+        assert_eq!(coins_first(vec![("pep", C), ("doge", B)], |k| k), vec![("pep", C), ("doge", B)]);
+    }
+
+    fn tx(id: u8, ins: &[(u8, u32)], outs: &[u64]) -> arcade_chain::Tx {
+        use arcade_chain::{Hash256, OutPoint, TxIn, TxOut};
+        let input = |t: [u8; 32], v: u32| TxIn { prevout: OutPoint { txid: Hash256(t), vout: v }, script_sig: vec![], sequence: 0, witness: vec![] };
+        let inputs = if ins.is_empty() { vec![input([0; 32], u32::MAX)] } else { ins.iter().map(|&(t, v)| input([t; 32], v)).collect() };
+        arcade_chain::Tx { version: 1, time: None, inputs, outputs: outs.iter().map(|&v| TxOut { value: v, script_pubkey: vec![id, v as u8] }).collect(), lock_time: 0, txid: arcade_chain::Hash256([id; 32]), raw: vec![], hogex: false }
+    }
+
+    #[test]
+    fn a_walk_makes_the_same_coins_records_as_lookups() {
+        // Height 1: coinbase 1. Height 2: coinbase 2, tx 3 spends 1:0, tx 4 spends 3:1 (same block). Height 3: tx 5
+        // spends 4:0, 2:0 (a coinbase) and 3:0; tx 6 spends an older coin only the store has (9:2).
+        let blocks = [vec![tx(1, &[], &[50])], vec![tx(2, &[], &[50]), tx(3, &[(1, 0)], &[20, 30]), tx(4, &[(3, 1)], &[29])], vec![tx(7, &[], &[50]), tx(5, &[(4, 0), (2, 0), (3, 0)], &[90]), tx(6, &[(9, 2)], &[1])]];
+        let made: Vec<(arcade_chain::Tx, u32)> = blocks.iter().enumerate().flat_map(|(h, b)| b.iter().map(move |t| (t.clone(), h as u32 + 1))).chain([(tx(9, &[(8, 0)], &[1, 2, 3]), 0)]).collect();
+        let asked = std::cell::Cell::new(0);
+        let mut lookup = |id: &arcade_chain::Hash256| {
+            asked.set(asked.get() + 1);
+            made.iter().find(|(t, _)| t.txid == *id).cloned()
+        };
+        let alone: Vec<_> = blocks.iter().enumerate().map(|(h, b)| coins_record_from(b, h as u32 + 1, None, &mut lookup)).collect();
+        let by_lookup = asked.replace(0);
+        let mut recent = Recent::default();
+        let walked: Vec<_> = blocks.iter().enumerate().map(|(h, b)| coins_record_from(b, h as u32 + 1, Some(&mut recent), &mut lookup)).collect();
+        assert_eq!(alone, walked);
+        assert!(alone.iter().all(|r| r.is_some()));
+        assert_eq!(by_lookup, 6);
+        assert_eq!(asked.get(), 3, "only the two coinbase spends and the older coin are looked up");
+    }
+
+    #[test]
+    fn earn_off_is_named_beside_caught_up() {
+        assert_eq!(off_note(&[]), None);
+        assert!(off_note(&["Pepecoin".into()]).unwrap().contains("off for Pepecoin"));
+        assert!(off_note(&["Pepecoin".into(), "Dogecoin".into()]).unwrap().contains("Pepecoin, Dogecoin"));
+    }
+
+    #[test]
     fn dogefeed_is_a_journaled_family_collections_is_not() {
         use arcade_chaindb::journal::DOGEFEED;
         assert_eq!(DOGEFEED, segment::FAMILY_DOGEFEED);
@@ -939,6 +1454,98 @@ mod tests {
         assert_eq!(*pruned.borrow(), vec![(r.first, r.last)]);
         assert_eq!((r.first, r.last), (0, 19));
         std::fs::remove_dir_all(&arc).unwrap();
+    }
+
+    /// Measuring stops when its time is up, mid-range too, and the next call goes on where it stopped: the sums come
+    /// out the same as measured in one go.
+    #[test]
+    fn measuring_stops_at_its_time_and_goes_on_where_it_stopped() {
+        let size = |h: u64| Some(h % 13 + 1);
+        let settled = 3 * RANGE + 5;
+        let whole = tally(0, None, settled, usize::MAX, None, size);
+        assert_eq!(whole.ranges.len(), 3);
+        assert!(!whole.more, "nothing past settled");
+        // A slow disk: each unit takes a while; every call has a few milliseconds.
+        let slow = |h: u64| {
+            std::thread::sleep(Duration::from_micros(200));
+            size(h)
+        };
+        let (mut ranges, mut part, mut calls) = (Vec::new(), None, 0);
+        loop {
+            let t0 = Instant::now();
+            let t = tally(ranges.len() as u64, part, settled, usize::MAX, Some(Instant::now() + Duration::from_millis(5)), slow);
+            assert!(t0.elapsed() < Duration::from_millis(200), "a call keeps to its time");
+            calls += 1;
+            ranges.extend(t.ranges);
+            part = t.part;
+            if !t.more {
+                break;
+            }
+            assert!(part.is_some() || !ranges.is_empty(), "stopped part way: where it is is kept");
+        }
+        assert!(calls > 3, "it took several calls");
+        assert_eq!(ranges, whole.ranges);
+        // A unit not here stops it there, kept as part way, nothing more now.
+        let t = tally(0, None, settled, usize::MAX, None, |h| (h < 7).then_some(1));
+        assert_eq!((t.ranges.len(), t.part, t.more), (0, Some((7, 7)), false));
+        // `most` ranges at a time still holds.
+        let t = tally(0, None, settled, 2, None, size);
+        assert_eq!((t.ranges.len(), t.more), (2, true));
+    }
+
+    /// With measuring left, a round still starts sealing first, and its measuring keeps to the round's time.
+    #[test]
+    fn a_round_with_measuring_left_still_starts_sealing() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let t0 = Instant::now();
+        seal_then_measure(
+            false,
+            || order.borrow_mut().push("seal"),
+            |measuring| {
+                assert!(measuring);
+                order.borrow_mut().push("measure");
+                // A family with years of ranges left, on a slow disk: the round's time stops it.
+                let t = tally(0, None, u64::MAX / 2, usize::MAX, Some(Instant::now() + MEASURE_BUDGET), |_| {
+                    std::thread::sleep(Duration::from_micros(100));
+                    Some(1)
+                });
+                assert!(t.more && t.part.is_some());
+            },
+        );
+        assert_eq!(*order.borrow(), vec!["seal", "measure"]);
+        assert!(t0.elapsed() < MEASURE_BUDGET + Duration::from_secs(1), "the round ends near its time, the next goes on");
+    }
+
+    /// Each state is reachable and says which it is: sealing over everything, then waiting for space, a failed run,
+    /// more to seal, measuring, the first round not run yet, idle.
+    #[test]
+    fn earn_states_tell_sealing_measuring_queued_and_waiting_apart() {
+        let code = |sealing, sealer, measuring| state_of(sealing, None, sealer, measuring, "waiting for disk space to seal Pepecoin blocks").0;
+        assert_eq!(code(Some("pep blocks 0..=999"), Sealer::Queued, Some("Pepecoin coins")), "sealing");
+        assert_eq!(state_of(Some("pep blocks 0..=999"), None, Sealer::Queued, None, "").1, "sealing pep blocks 0..=999");
+        assert_eq!(code(None, Sealer::Space, Some("Pepecoin coins")), "waiting_space");
+        assert!(state_of(None, None, Sealer::Space, None, "waiting for disk space to seal Pepecoin blocks").1.contains("disk space"));
+        assert_eq!(code(None, Sealer::Failed, None), "seal_failed");
+        assert_eq!(code(None, Sealer::Queued, Some("Pepecoin coins")), "queued");
+        assert_eq!(code(None, Sealer::CaughtUp, Some("Pepecoin coins")), "measuring");
+        assert!(state_of(None, None, Sealer::CaughtUp, Some("Pepecoin coins"), "").1.contains("Pepecoin coins"));
+        assert_eq!(code(None, Sealer::NotYet, None), "starting");
+        assert_eq!(code(None, Sealer::CaughtUp, None), "idle");
+    }
+
+    /// While a chain installs, a round starts no sealing and measures nothing (it still attests and offers), and the
+    /// state says what it waits for, over everything but a run finishing its batch.
+    #[test]
+    fn an_install_holds_sealing_and_measuring_and_says_so() {
+        let order = std::cell::RefCell::new(Vec::new());
+        seal_then_measure(true, || order.borrow_mut().push("seal"), |measuring| order.borrow_mut().push(if measuring { "measure" } else { "round only" }));
+        assert_eq!(*order.borrow(), vec!["round only"]);
+        let (code, why) = state_of(None, Some("Litecoin"), Sealer::Queued, Some("Pepecoin coins"), "");
+        assert_eq!(code, "waiting_install");
+        assert!(why.contains("Litecoin"), "{why}");
+        assert_eq!(state_of(None, Some("Litecoin"), Sealer::Space, None, "low").0, "waiting_install");
+        assert_eq!(state_of(Some("pep blocks 0..=999"), Some("Litecoin"), Sealer::Queued, None, "").0, "sealing", "a batch under way ends first");
+        assert_eq!(state_of(None, None, Sealer::Queued, None, "").0, "queued", "once the install is done, sealing goes on");
     }
 
     /// A segment through its range's end with a full segment's bytes is one whose close is still owed.

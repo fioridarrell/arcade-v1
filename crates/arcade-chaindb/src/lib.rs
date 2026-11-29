@@ -10,7 +10,13 @@ pub mod db;
 pub mod indexer;
 pub mod initsync;
 pub mod ixconv;
+pub mod ixdirect;
 pub mod ixfile;
+pub mod ixord;
+pub mod initpass;
+pub mod initjoin;
+pub mod ixbulk;
+pub mod ixinit;
 pub mod ixset;
 pub mod pace;
 pub mod journal;
@@ -25,7 +31,7 @@ pub mod undo;
 
 pub use db::{ChainDb, Coin, HeaderRec, RichList, RichRow, Tip};
 pub use proven::MoneyDepth;
-pub use indexer::{BlockCtx, Indexer, Prevout};
+pub use indexer::{BlockCtx, Bulk, Indexer, Prevout, SparseCtx};
 
 #[cfg(test)]
 mod tests;

@@ -164,6 +164,27 @@ pub struct Sorted {
 }
 
 impl Sorted {
+    /// All records of these run files (each sorted by key, written as a Sorter writes them) in
+    /// key order. The files are deleted when the Sorted is dropped.
+    pub(crate) fn from_runs(runs: Vec<PathBuf>) -> Result<Sorted> {
+        let mut readers = Vec::new();
+        for p in &runs {
+            readers.push(BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(io)?));
+        }
+        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs };
+        for i in 0..s.readers.len() {
+            s.refill(i)?;
+        }
+        Ok(s)
+    }
+
+    /// As [`Sorted::from_runs`], but the files stay when the reader is dropped.
+    pub(crate) fn keeping(runs: Vec<PathBuf>) -> Result<Sorted> {
+        let mut s = Sorted::from_runs(runs)?;
+        s.runs.clear();
+        Ok(s)
+    }
+
     fn refill(&mut self, i: usize) -> Result<()> {
         let mut n = [0u8; 4];
         match self.readers[i].read_exact(&mut n) {
@@ -287,37 +308,20 @@ impl ChainDb {
     /// Write the tx index rows of stored blocks, `bs` = their block numbers, in one sorted pass.
     pub fn write_txs_for(&self, params: &ChainParams, bs: &[u32], tmp: &Path, stop: &AtomicBool, note: Note) -> Result<u64> {
         let c = params.chain_no;
-        let mut s = Sorter::new(tmp, &format!("txs-{c}"))?;
         // Read in block-number order, not height order: an init install stores blocks in the
         // order they arrive, so height order jumps all over the file (one seek per block on a
-        // spinning disk, ~100 blocks/s), while block-number order follows the file. The rows go
-        // through the sorter and TXS keeps every value of a key (dup), so the order changes nothing.
+        // spinning disk, ~100 blocks/s), while block-number order follows the file. Several
+        // threads read and hash (crate::ixinit), each sorting its own rows; TXS keeps every
+        // value of a key (dup), so the order they come in changes nothing.
         let mut order: Vec<u32> = bs.to_vec();
         order.sort_unstable();
-        let bs = &order[..];
-        for (i, chunk) in bs.chunks(500).enumerate() {
-            crate::cpushare::pace();
-            if stop.load(Ordering::Relaxed) {
-                return Err(err("stopped"));
-            }
-            crate::pace::wait(c);
-            self.store(c).read(|r| {
-                for &b in chunk {
-                    for (k, raw) in r.scan_prefix(BLOCK_TX, &k_block(c, b))? {
-                        let p = be_u32(&k, k.len() - 4);
-                        let txid = row_txid(&raw, params)?;
-                        let mut bp = b.to_be_bytes().to_vec();
-                        bp.extend_from_slice(&p.to_be_bytes());
-                        s.push(&k_txs(c, &txid.t12()), &bp)?;
-                    }
-                }
-                Ok(())
-            })?;
-            if i % 200 == 0 {
-                note(format!("transaction index: reading block {} of {}", (i * 500).min(bs.len()), bs.len()));
-            }
-        }
-        let mut sorted = s.finish()?;
+        std::fs::create_dir_all(tmp).map_err(io)?;
+        let sorted = self.txs_rows_sorted(params, &order, tmp, stop, note)?;
+        self.write_txs_rows(c, sorted, note)
+    }
+
+    /// Write sorted tx index rows (key order), in batches.
+    pub(crate) fn write_txs_rows(&self, c: u16, mut sorted: Sorted, note: Note) -> Result<u64> {
         let mut n = 0u64;
         loop {
             let mut batch = Vec::with_capacity(50_000);

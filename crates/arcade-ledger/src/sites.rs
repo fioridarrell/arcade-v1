@@ -16,7 +16,6 @@ use crate::names::{self, py_space, py_strip};
 use crate::ord;
 use arcade_chain::params::ChainParams;
 use arcade_chaindb::ChainDb;
-use arcade_store::KeyBuf;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -340,26 +339,22 @@ pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
     if hi <= lo {
         return Vec::new();
     }
-    let pre = KeyBuf::new().u16(c).done();
     let mut out = Vec::new();
-    db.store(c)
-        .read(|r| {
-            let after = KeyBuf::new().u16(c).u64(lo.saturating_sub(1)).done();
-            for (key, iid) in r.scan_after(ord::NUM, &pre, (lo > 0).then_some(&after[..]), (hi - lo) as usize)? {
-                let n = u64::from_be_bytes(key[2..10].try_into().unwrap());
-                if n >= hi {
-                    break;
-                }
-                if let Some(v) = r.get(ord::INSC, &KeyBuf::new().u16(c).bytes(&iid).done())? {
-                    // Cheap test first: most rows are not JSON with this "p".
-                    if v.windows(6).any(|w| w == b"\"mesh\"") && serde_json::from_slice::<Value>(&v).is_ok_and(|v| v["proto"] == PROTO) {
-                        out.push((n, ord::iid_str(&iid)));
-                    }
+    db.ord_read(c, |r| {
+        for (n, iid) in r.nums_after((lo > 0).then(|| lo - 1), (hi - lo) as usize)? {
+            if n >= hi {
+                break;
+            }
+            if let Some(v) = r.insc(&iid)? {
+                // Cheap test first: most rows are not JSON with this "p".
+                if v.windows(6).any(|w| w == b"\"mesh\"") && serde_json::from_slice::<Value>(&v).is_ok_and(|v| v["proto"] == PROTO) {
+                    out.push((n, ord::iid_str(&iid)));
                 }
             }
-            Ok(())
-        })
-        .ok();
+        }
+        Ok(())
+    })
+    .ok();
     out
 }
 

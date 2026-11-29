@@ -117,8 +117,29 @@ else
       if ls "$d"/libclang*.so* >/dev/null 2>&1; then export LIBCLANG_PATH="$d"; fi
     done
   fi
+  # The C++ headers too (cstddef): gcc's own C++ folders, which libclang without clang's resource headers misses.
   if [ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ] && command -v gcc >/dev/null; then
-    export BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"
+    GV="$(gcc -dumpversion | cut -d. -f1)"; GM="$(gcc -dumpmachine)"
+    BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"
+    for d in "/usr/include/c++/$GV" "/usr/include/$GM/c++/$GV"; do
+      [ -d "$d" ] && BINDGEN_EXTRA_CLANG_ARGS="$BINDGEN_EXTRA_CLANG_ARGS -I$d"
+    done
+    export BINDGEN_EXTRA_CLANG_ARGS
+  fi
+  # One clear line for each tool the build needs and doesn't find, before cargo starts (a failed first build costs the
+  # most time of all).
+  MISSING=()
+  command -v cc >/dev/null || MISSING+=("a C compiler (apt: build-essential)")
+  command -v c++ >/dev/null || MISSING+=("a C++ compiler (apt: build-essential)")
+  command -v pkg-config >/dev/null || MISSING+=("pkg-config (apt: pkg-config)")
+  command -v cmake >/dev/null || MISSING+=("cmake (apt: cmake)")
+  # libclang can be found by bindgen in places the search above doesn't look: a warning only.
+  [ -n "${LIBCLANG_PATH:-}" ] || echo "Note: libclang wasn't found in the usual folders (apt: clang libclang-dev); the build may stop at mdbx-sys." >&2
+  ls /usr/include/gmp.h /usr/include/*/gmp.h /usr/local/include/gmp.h >/dev/null 2>&1 || MISSING+=("the GMP headers (apt: libgmp-dev)")
+  if [ ${#MISSING[@]} -gt 0 ]; then
+    for m in "${MISSING[@]}"; do echo "Missing for the build: $m" >&2; done
+    echo "Install them, then run this script again." >&2
+    exit 1
   fi
 
   PKGS=(-p arcaded -p arcade-cli -p arcade-signer)

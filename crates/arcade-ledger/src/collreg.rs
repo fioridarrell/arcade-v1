@@ -34,7 +34,16 @@
 //!   coll.v1.of     C|iid                 -> root number u64 | item number u64
 //!   coll.v1.state  C|"seq"               -> u64      the next json-group row of ord.v1.types to read
 //!   (read [`BATCH`] rows a pass; each pass writes its position, so a restart resumes there)
+//!   (a pass looks its rows up sorted: numbers in number order, then records in key order, so a
+//!    catch-up of millions of rows is a few sweeps over the ord tables, not a random read each)
 //!   coll.v1.state  C|"last"              -> number u64 | iid   the last row read (the reorg check)
+//!
+//! Where the ord index keeps its collection list (ordtypes `C|0xFE`: the json rows of the
+//! collection type, under their json seq), a page reads only the list's rows in it, then the
+//! page's last json row (or, where a row isn't deep enough, the last deep one by a binary search:
+//! numbers follow the blocks). "seq" and "last" stay json-group positions, so the reorg checks
+//! are the same reads as before and every pass ends where the json-row reading would end. Below
+//! the list's `from` (types built before the list) the json rows are read as before.
 //!
 //! A root is known by its number here and by its txid to people (`<txid>i0`).
 
@@ -58,7 +67,13 @@ pub const MAX_SUPPLY: u64 = 1_000_000;
 /// saved position, writes what it read, and says whether more are waiting. On a chain with
 /// millions of JSON inscriptions (PRC-20 mints are JSON) a pass that read them all would run for
 /// hours before writing anything, and chase the ord index's newest rows while it builds.
-pub const BATCH: usize = 2_000;
+/// A page is looked up sorted ([`scan_batch`]): its numbers in number order, then its records in
+/// key order, so a big page costs about one sweep of the tables (2,000 rows a pass, each a random
+/// read, took Pepecoin ~4.7 h after an init). Memory: ~100 bytes a row (~20 MB a page).
+pub const BATCH: usize = 200_000;
+/// Records looked up in one read transaction of a page (in key order): short snapshots, so a
+/// page on a hard disk doesn't hold one open for minutes while the ord index writes.
+const REC_CHUNK: usize = 50_000;
 /// Items per page of a collection.
 pub const PAGE: usize = 48;
 /// The pseudo-collection of a chain's first thousand inscriptions.
@@ -258,11 +273,48 @@ fn get(db: &ChainDb, table: &str, key: &[u8]) -> Option<Vec<u8>> {
 
 /// The inscription with number `n` on chain `c`, when its record is held here.
 pub fn iid_of_number(db: &ChainDb, c: u16, n: u64) -> Option<[u8; 36]> {
-    get(db, ord::NUM, &k(c).u64(n).done()).and_then(|v| v.as_slice().try_into().ok())
+    db.ord_read(c, |o| o.num(n)).ok().flatten().and_then(|v| v.as_slice().try_into().ok())
 }
 
 fn record(db: &ChainDb, c: u16, iid: &[u8; 36]) -> Option<Value> {
-    get(db, ord::INSC, &k(c).bytes(iid).done()).and_then(|v| serde_json::from_slice(&v).ok())
+    db.ord_read(c, |o| o.insc(iid)).ok().flatten().and_then(|v| serde_json::from_slice(&v).ok())
+}
+
+/// What the reading needs of a record: its height (`u64::MAX` when it has none) and whether it
+/// is of the collection type. None for a record that is not JSON (as [`record`] reads it).
+fn rec_seen(raw: &[u8]) -> Option<(u64, bool)> {
+    let rec: Value = serde_json::from_slice(raw).ok()?;
+    let ct = rec["ct"].as_str().unwrap_or("");
+    Some((rec["h"].as_u64().unwrap_or(u64::MAX), ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(CONTENT_TYPE)))
+}
+
+/// A row's id and its record's [`rec_seen`] (None where the index has none).
+type Seen = (Option<[u8; 36]>, Option<(u64, bool)>);
+
+/// Each number's [`Seen`], looked up sorted: the numbers in number order in one snapshot, then
+/// the records in key order (`ord.v1.insc` is keyed by id), a [`REC_CHUNK`] at a time.
+fn look_sorted(db: &ChainDb, c: u16, nums: &[u64]) -> StoreResult<Vec<Seen>> {
+    let mut out: Vec<Seen> = vec![(None, None); nums.len()];
+    let mut order: Vec<usize> = (0..nums.len()).collect();
+    order.sort_unstable_by_key(|&i| nums[i]);
+    db.ord_read(c, |o| {
+        for &i in &order {
+            out[i].0 = o.num(nums[i]).ok().flatten().and_then(|v| v.as_slice().try_into().ok());
+        }
+        Ok(())
+    })?;
+    let mut order: Vec<usize> = (0..nums.len()).filter(|&i| out[i].0.is_some()).collect();
+    order.sort_unstable_by_key(|&i| out[i].0);
+    for chunk in order.chunks(REC_CHUNK) {
+        db.ord_read(c, |o| {
+            for &i in chunk {
+                let iid = out[i].0.unwrap();
+                out[i].1 = o.insc(&iid).ok().flatten().and_then(|v| rec_seen(&v));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(out)
 }
 
 /// Every row of the collection tables on chain `c` goes (a reorg moved an inscription read
@@ -317,6 +369,90 @@ pub fn scan(db: &ChainDb, p: &ChainParams, tip: u32) -> StoreResult<Pass> {
 
 /// [`scan`] reading at most `batch` JSON-group rows (tests use small ones).
 pub fn scan_batch(db: &ChainDb, p: &ChainParams, tip: u32, batch: usize) -> StoreResult<Pass> {
+    scan_with(db, p, tip, batch, true)
+}
+
+/// [`scan_batch`] the way it read before, a number and a record at a time in row order (tests
+/// check the sorted reading gives the same tables).
+#[doc(hidden)]
+pub fn scan_batch_rowwise(db: &ChainDb, p: &ChainParams, tip: u32, batch: usize) -> StoreResult<Pass> {
+    scan_with(db, p, tip, batch, false)
+}
+
+/// [`scan_batch`] reading every json-group row, not the collection list (tests check the list
+/// gives the same passes and tables).
+#[doc(hidden)]
+pub fn scan_batch_json(db: &ChainDb, p: &ChainParams, tip: u32, batch: usize) -> StoreResult<Pass> {
+    scan_mode(db, p, tip, batch, true, false)
+}
+
+fn scan_with(db: &ChainDb, p: &ChainParams, tip: u32, batch: usize, sorted: bool) -> StoreResult<Pass> {
+    scan_mode(db, p, tip, batch, sorted, sorted)
+}
+
+/// Whether json row `seq` is in the index and deep enough: its number, id and height.
+fn probe(db: &ChainDb, c: u16, g: u8, seq: u64, deep: u64) -> Option<(u64, [u8; 36], u64)> {
+    let n = crate::ordtypes::row(db, c, g, seq)?;
+    let iid = iid_of_number(db, c, n)?;
+    let (h, _) = db.ord_read(c, |o| o.insc(&iid)).ok().flatten().and_then(|v| rec_seen(&v))?;
+    (h <= deep).then_some((n, iid, h))
+}
+
+/// A page read from the collection list: what the json-row reading of the same page does, with
+/// the same stop (the first row not deep enough or not in the index). Returns whether it stopped.
+#[allow(clippy::too_many_arguments)]
+fn list_page(db: &ChainDb, c: u16, g: u8, pg: &crate::ordtypes::CollPage, deep: u64, seq: &mut u64, last: &mut Option<(u64, [u8; 36])>, fresh: &mut Vec<(u64, [u8; 36])>, height: &mut u64) -> StoreResult<bool> {
+    let mut nums: Vec<u64> = pg.rows.iter().map(|x| x.1).collect();
+    nums.extend(pg.edge);
+    let looked = look_sorted(db, c, &nums)?;
+    // The json seq of a row that stops the reading.
+    let mut stop = None;
+    for (i, &(s, n)) in pg.rows.iter().enumerate() {
+        match looked[i] {
+            (Some(iid), Some((h, coll))) if h <= deep => {
+                if coll {
+                    fresh.push((n, iid));
+                }
+                *last = Some((n, iid));
+                *height = h;
+                *seq = s + 1;
+            }
+            _ => {
+                stop = Some(s);
+                break;
+            }
+        }
+    }
+    if stop.is_none() && *seq < pg.hi {
+        match (pg.edge, looked.last()) {
+            (Some(n), Some(&(Some(iid), Some((h, _))))) if h <= deep => {
+                *last = Some((n, iid));
+                *height = h;
+                *seq = pg.hi;
+            }
+            _ => stop = Some(pg.hi - 1),
+        }
+    }
+    let Some(s) = stop else { return Ok(false) };
+    // The rows between: deep up to the first that isn't (rows run in number order, numbers in
+    // block order), found by halving.
+    let (mut lo, mut hi) = (*seq, s);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match probe(db, c, g, mid, deep) {
+            Some((n, iid, h)) => {
+                *last = Some((n, iid));
+                *height = h;
+                lo = mid + 1;
+            }
+            None => hi = mid,
+        }
+    }
+    *seq = lo;
+    Ok(true)
+}
+
+fn scan_mode(db: &ChainDb, p: &ChainParams, tip: u32, batch: usize, sorted: bool, use_list: bool) -> StoreResult<Pass> {
     let c = p.chain_no;
     let mut pass = Pass::default();
     let store = db.wstore(c)?;
@@ -369,30 +505,51 @@ pub fn scan_batch(db: &ChainDb, p: &ChainParams, tip: u32, batch: usize) -> Stor
     let mut last: Option<(u64, [u8; 36])> = None;
     let mut fresh: Vec<(u64, [u8; 36])> = Vec::new();
     // One page of at most `batch` rows from the saved position: bounded however many rows there
-    // are, and however fast the ord index adds them.
+    // are, and however fast the ord index adds them. From the collection list where it covers
+    // the position.
+    let list = if use_list && meta.coll_from.is_some_and(|f| seq >= f) { crate::ordtypes::coll_page(db, c, seq, batch.max(1) as u64)? } else { None };
+    if let Some(pg) = list {
+        let full = pg.end.saturating_sub(seq) >= batch.max(1) as u64;
+        let stopped = list_page(db, c, json_g, &pg, deep as u64, &mut seq, &mut last, &mut fresh, &mut pass.height)?;
+        return finish(db, p, pass, seq, full && !stopped, last, fresh);
+    }
     let after = (seq > 0).then(|| k(c).u8(json_g).u64(seq - 1).done());
     let rows = db.store(c).read(|r| r.scan_after(crate::ordtypes::TYPES, &pre, after.as_deref(), batch.max(1)))?;
     let full = rows.len() >= batch.max(1);
+    let nums: Vec<u64> = rows.into_iter().map(|(_, v)| be_u64(&v, 0)).collect();
+    let looked = if sorted { look_sorted(db, c, &nums)? } else { Vec::new() };
     let mut stopped = false;
-    for (_, v) in rows {
-        let n = be_u64(&v, 0);
-        let Some(iid) = iid_of_number(db, c, n) else { stopped = true; break };
-        let Some(rec) = record(db, c, &iid) else { stopped = true; break };
-        let h = rec["h"].as_u64().unwrap_or(u64::MAX);
+    // In row order either way: the first row not (deep enough) in the index stops the reading.
+    for (i, &n) in nums.iter().enumerate() {
+        let (iid, seen) = if sorted {
+            looked[i]
+        } else {
+            let iid = iid_of_number(db, c, n);
+            (iid, iid.and_then(|x| db.ord_read(c, |o| o.insc(&x)).ok().flatten()).and_then(|v| rec_seen(&v)))
+        };
+        let (Some(iid), Some((h, coll))) = (iid, seen) else { stopped = true; break };
         if h > deep as u64 {
             stopped = true;
             break;
         }
-        let ct = rec["ct"].as_str().unwrap_or("");
-        if ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(CONTENT_TYPE) {
+        if coll {
             fresh.push((n, iid));
         }
         last = Some((n, iid));
         pass.height = h;
         seq += 1;
     }
+    finish(db, p, pass, seq, full && !stopped, last, fresh)
+}
+
+/// The end of a pass: the page's candidates and position written, then the roots settled.
+fn finish(db: &ChainDb, p: &ChainParams, mut pass: Pass, seq: u64, more: bool, last: Option<(u64, [u8; 36])>, fresh: Vec<(u64, [u8; 36])>) -> StoreResult<Pass> {
+    let c = p.chain_no;
+    let store = db.wstore(c)?;
+    let seq_key = k(c).bytes(b"seq").done();
+    let last_key = k(c).bytes(b"last").done();
     pass.seq = seq;
-    pass.more = full && !stopped;
+    pass.more = more;
     if let Some((n, iid)) = last {
         store.write(|w| {
             for (n, iid) in &fresh {

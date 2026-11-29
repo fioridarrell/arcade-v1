@@ -1332,7 +1332,7 @@ fn geneses(x: &Ctx, height: u32) -> Option<u32> {
     if !x.has("ord") {
         return None;
     }
-    let v = x.node.chain.store(x.c()).read(|r| r.get(ord::BLOCK, &KeyBuf::new().u16(x.c()).u32(height).done())).ok()??;
+    let v = ord::block_line(&x.node.chain, x.c(), height)?;
     Some(u32::from_be_bytes(v[64..68].try_into().ok()?))
 }
 

@@ -554,6 +554,50 @@ pub struct Report {
     pub broken_count: u64,
 }
 
+/// Check one block of a stored chain whose spent coins are known (`spent`: per transaction, its
+/// inputs' coins), counted into `part`: what [`replay`] does with each block.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_into(db: &crate::ChainDb, params: &ChainParams, h: u32, hash: &Hash256, blk: &Block, spent: &[Vec<Spent>], all_scripts: bool, part: &mut Report) {
+    let c = params.chain_no;
+    let mtp = |x: u32| db.median_time_past(c, x).ok().flatten();
+    match check_info(params, blk, h, spent, script_flags(params, h, all_scripts), &mtp) {
+        Ok(info) => {
+            if info.limit == Some(info.coinbase_out) {
+                part.full_reward += 1;
+            }
+        }
+        Err(b) => {
+            part.broken_count += 1;
+            part.broken.push((h, hash.to_hex(), format!("tx {}: {}", b.tx, b.why)));
+        }
+    }
+    part.checked += 1;
+    part.txs += blk.txs.len() as u64;
+    part.inputs += spent.iter().map(|v| v.len() as u64).sum::<u64>();
+}
+
+/// Add a part's counts to a report (the first 100 broken blocks kept); done_to is the caller's.
+pub(crate) fn add_part(r: &mut Report, part: Report) {
+    r.checked += part.checked;
+    r.txs += part.txs;
+    r.inputs += part.inputs;
+    r.no_body += part.no_body;
+    r.no_coin += part.no_coin;
+    r.full_reward += part.full_reward;
+    r.broken_count += part.broken_count;
+    for b in part.broken {
+        if r.broken.len() < 100 {
+            r.broken.push(b);
+        }
+    }
+}
+
+/// Mark this thread as one of several checking whole blocks at once: its blocks' scripts stay
+/// on it.
+pub(crate) fn blocks_in_parallel(on: bool) {
+    BLOCKS_IN_PARALLEL.set(on);
+}
+
 /// Check blocks `from..=to` of a stored chain against its rules (the same [`check`] connecting
 /// runs), each spent coin read from the block holding its transaction (a sealed block through the
 /// store's sealed reader). On `threads` threads, `chunk` blocks at a time; `stop` ends it early;
@@ -652,37 +696,12 @@ pub fn replay(db: &crate::ChainDb, params: &ChainParams, from: u32, to: u32, thr
                             continue;
                         }
                         let spent: Vec<Vec<Spent>> = coins.iter().map(|v| v.iter().map(|(value, script, height, cb, pegout)| Spent { value: *value, script, height: *height, coinbase: *cb, pegout: *pegout }).collect()).collect();
-                        let mtp = |x: u32| db.median_time_past(c, x).ok().flatten();
-                        match check_info(params, &blk, h, &spent, script_flags(params, h, all_scripts), &mtp) {
-                            Ok(info) => {
-                                if info.limit == Some(info.coinbase_out) {
-                                    part.full_reward += 1;
-                                }
-                            }
-                            Err(b) => {
-                                part.broken_count += 1;
-                                part.broken.push((h, hash.to_hex(), format!("tx {}: {}", b.tx, b.why)));
-                            }
-                        }
-                        part.checked += 1;
-                        part.txs += blk.txs.len() as u64;
-                        part.inputs += spent.iter().map(|v| v.len() as u64).sum::<u64>();
+                        check_into(db, params, h, &hash, &blk, &spent, all_scripts, &mut part);
                     }
                     let mut r = report.lock().unwrap();
                     let mut o = open.lock().unwrap();
                     o.remove(&start);
-                    r.checked += part.checked;
-                    r.txs += part.txs;
-                    r.inputs += part.inputs;
-                    r.no_body += part.no_body;
-                    r.no_coin += part.no_coin;
-                    r.full_reward += part.full_reward;
-                    r.broken_count += part.broken_count;
-                    for b in part.broken {
-                        if r.broken.len() < 100 {
-                            r.broken.push(b);
-                        }
-                    }
+                    add_part(&mut r, part);
                     let handed = next.load(Relaxed).min(to.saturating_add(1));
                     r.done_to = o.iter().next().map(|s| s.saturating_sub(1)).unwrap_or(handed.saturating_sub(1)).max(r.done_to);
                     drop(o);

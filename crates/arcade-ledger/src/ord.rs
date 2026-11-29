@@ -19,7 +19,7 @@
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Hash256, OutPoint, Tx};
 use arcade_chaindb::undo::Logged;
-use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
+use arcade_chaindb::{BlockCtx, Bulk, ChainDb, Indexer, Prevout, SparseCtx};
 use arcade_store::{KeyBuf, Result, TableDef};
 use arcade_store::key::{be_u32, be_u64};
 use serde_json::{json, Value};
@@ -243,6 +243,26 @@ pub fn genesis_ctype(s: &[u8], d: Dialect) -> Option<Vec<u8>> {
         return None;
     }
     Some(p[2].clone())
+}
+
+/// A block's ord fingerprint line and its genesis count, as `connect` writes them in `ord.v1.block`. They follow from
+/// the block alone (every envelope, whatever its fate), so a journal fetched from another arcade can be checked
+/// block by block against our own blocks (docs/INDEXINIT.md §3.4).
+pub fn block_line_of(p: &ChainParams, block: &arcade_chain::Block) -> ([u8; 32], u32) {
+    let d = dialect(p);
+    let mut lines = String::new();
+    for tx in block.txs.iter().filter(|t| !t.is_coinbase()) {
+        if d == Dialect::Ord {
+            for (n, e) in crate::ordwit::envelopes(tx).iter().enumerate() {
+                let ct = e.content_type.clone().unwrap_or_default();
+                lines.push_str(&format!("{}i{n}:{}:{}\n", tx.txid.to_hex(), e.input, hex::encode(ct)));
+            }
+        } else if let Some(ct) = tx.inputs.first().and_then(|i| genesis_ctype(&i.script_sig, d)) {
+            lines.push_str(&format!("{}i0:0:{}\n", tx.txid.to_hex(), hex::encode(ct)));
+        }
+    }
+    let line: [u8; 32] = Sha256::digest(format!("{}\n{lines}", block.header.hash().to_hex()).as_bytes()).into();
+    (line, lines.lines().count() as u32)
 }
 
 /// A continuation script: its first push must be `left - 1`.
@@ -536,11 +556,9 @@ impl OrdIndexer {
     /// sits at the first unit of its input's value, or at its pointer when that is inside the outputs; inscriptions
     /// that go to the fee go to the block's coinbase, which ord reads last, so they are numbered last. Before the
     /// jubilee a cursed one is numbered -1, -2, ...; after, it is "vindicated" and numbered as any other.
-    fn connect_ord(&self, ctx: &BlockCtx) -> Result<()> {
-        let p = ctx.params;
+    fn connect_ord(&self, l: &Logged, p: &ChainParams, height: u32, hash: &Hash256, block_txs: &[Tx], prevouts: &[Vec<Prevout>]) -> Result<()> {
         let c = p.chain_no;
-        let l = ctx.l;
-        let jubilant = ctx.height >= jubilee(p);
+        let jubilant = height >= jubilee(p);
         let mut blessed = l.get(STATE, &k(c, b"next"))?.map(|v| be_u64(&v, 0)).unwrap_or(0);
         let mut cursed_n = l.get(STATE, &k(c, b"cursed"))?.map(|v| be_u64(&v, 0)).unwrap_or(0);
         let start = (blessed, cursed_n);
@@ -550,9 +568,9 @@ impl OrdIndexer {
         let mut moves = String::new();
         // The coinbase's own value space: the subsidy first, then each transaction's fee in turn; inscriptions that
         // go to a fee wait here (ord's `self.flotsam`) for the coinbase, read after every other transaction.
-        let mut reward = ltc_subsidy(ctx.height);
+        let mut reward = ltc_subsidy(height);
         let mut to_coinbase: Vec<Flot> = Vec::new();
-        for (pos, tx) in ctx.block.txs.iter().enumerate() {
+        for (pos, tx) in block_txs.iter().enumerate() {
             if tx.is_coinbase() {
                 continue;
             }
@@ -585,7 +603,7 @@ impl OrdIndexer {
                     inscribed.entry(offset).or_insert((iid, 0)).1 += 1;
                 }
                 let offset = total_in;
-                let in_value = ctx.prevouts[pos].get(j).map(|x| x.value).unwrap_or(0);
+                let in_value = prevouts[pos].get(j).map(|x| x.value).unwrap_or(0);
                 total_in += in_value;
                 // The envelopes in this input.
                 while envs_iter.peek().is_some_and(|e| e.input == j as u32) {
@@ -653,7 +671,7 @@ impl OrdIndexer {
                     let f = rest.next().unwrap();
                     let off = f.offset - out_start;
                     let burned = o.script_pubkey.first() == Some(&0x6a);
-                    self.land(l, ctx, f, Some((&txid, vout as u32, off, &o.script_pubkey)), burned, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
+                    self.land(l, p, height, f, Some((&txid, vout as u32, off, &o.script_pubkey)), burned, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
                 }
                 out_start = end;
             }
@@ -664,7 +682,7 @@ impl OrdIndexer {
             reward += total_in.saturating_sub(out_start);
         }
         // The coinbase, last: what went to fees lands in its outputs, or is lost past them.
-        if let Some(cb) = ctx.block.txs.first().filter(|t| t.is_coinbase()) {
+        if let Some(cb) = block_txs.first().filter(|t| t.is_coinbase()) {
             let cbid = cb.txid;
             let mut out_start = 0u64;
             let mut rest = to_coinbase.into_iter().peekable();
@@ -674,12 +692,12 @@ impl OrdIndexer {
                     let f = rest.next().unwrap();
                     let off = f.offset - out_start;
                     let burned = o.script_pubkey.first() == Some(&0x6a);
-                    self.land(l, ctx, f, Some((&cbid, vout as u32, off, &o.script_pubkey)), burned, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
+                    self.land(l, p, height, f, Some((&cbid, vout as u32, off, &o.script_pubkey)), burned, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
                 }
                 out_start = end;
             }
             for f in rest {
-                self.land(l, ctx, f, None, false, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
+                self.land(l, p, height, f, None, false, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
             }
         }
         if (blessed, cursed_n) != start {
@@ -689,12 +707,12 @@ impl OrdIndexer {
         if let (true, Some(m)) = (typed, &types) {
             crate::ordtypes::save(l, c, m)?;
         }
-        let line: [u8; 32] = Sha256::digest(format!("{}\n{lines}", ctx.block.header.hash().to_hex()).as_bytes()).into();
+        let line: [u8; 32] = Sha256::digest(format!("{}\n{lines}", hash.to_hex()).as_bytes()).into();
         let mv: [u8; 32] = Sha256::digest(moves.as_bytes()).into();
         let mut v = line.to_vec();
         v.extend_from_slice(&mv);
         v.extend_from_slice(&(lines.lines().count() as u32).to_be_bytes());
-        l.put(BLOCK, &KeyBuf::new().u16(c).u32(ctx.height).done(), &v)?;
+        l.put(BLOCK, &KeyBuf::new().u16(c).u32(height).done(), &v)?;
         Ok(())
     }
 
@@ -703,7 +721,8 @@ impl OrdIndexer {
     fn land(
         &self,
         l: &Logged,
-        ctx: &BlockCtx,
+        p: &ChainParams,
+        height: u32,
         f: Flot,
         at: Option<(&Hash256, u32, u64, &[u8])>,
         burned: bool,
@@ -713,7 +732,6 @@ impl OrdIndexer {
         types: &mut Option<crate::ordtypes::Meta>,
         typed: &mut bool,
     ) -> Result<()> {
-        let p = ctx.params;
         let c = p.chain_no;
         let iid = f.iid;
         let s = iid_str(&iid);
@@ -726,7 +744,7 @@ impl OrdIndexer {
                     moves.push_str(&format!("M {s} {}:{vout}:{off}\n", txid.to_hex()));
                     if burned {
                         if let Some(mut row) = l.get(INSC, &k(c, &iid))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) {
-                            row["burned"] = json!(ctx.height);
+                            row["burned"] = json!(height);
                             l.put(INSC, &k(c, &iid), row.to_string().as_bytes())?;
                         }
                     }
@@ -741,7 +759,7 @@ impl OrdIndexer {
                     l.del(AT, &k(c, &iid))?;
                     moves.push_str(&format!("X {s}\n"));
                     if let Some(mut row) = l.get(INSC, &k(c, &iid))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) {
-                        row["lost"] = json!(ctx.height);
+                        row["lost"] = json!(height);
                         l.put(INSC, &k(c, &iid), row.to_string().as_bytes())?;
                     }
                     if let Some(ft) = f.from {
@@ -763,7 +781,7 @@ impl OrdIndexer {
         };
         let ct = String::from_utf8_lossy(n.env.content_type.as_deref().unwrap_or_default()).into_owned();
         let body = n.env.body.clone().unwrap_or_default();
-        let mut row = json!({"n": number, "h": ctx.height, "p": n.pos, "ct": ct, "size": body.len(), "pieces": 1,
+        let mut row = json!({"n": number, "h": height, "p": n.pos, "ct": ct, "size": body.len(), "pieces": 1,
                              "txs": [n.txid.to_hex()], "e": n.e});
         if let Some(pr) = protocol_of(&body) {
             row["proto"] = json!(pr);
@@ -801,11 +819,11 @@ impl OrdIndexer {
                     moves.push_str(&format!("B {s} {}:{vout}:{off}\n", txid.to_hex()));
                     landed = Some(holder(p, script));
                     if burned {
-                        row["burned"] = json!(ctx.height);
+                        row["burned"] = json!(height);
                     }
                 }
                 None => {
-                    row["lost"] = json!(ctx.height);
+                    row["lost"] = json!(height);
                     moves.push_str(&format!("X {s}\n"));
                 }
             }
@@ -826,7 +844,7 @@ impl OrdIndexer {
         // The riders (tokens, names) count blessed inscriptions after #0 only, as ord20-indexer does (`number > 0`).
         if number > 0 {
             for h in &self.hooks {
-                h.born(l, c, &Born { params: p, iid: &iid, number: number as u64, height: ctx.height, ctype: &ct, body: &body,
+                h.born(l, c, &Born { params: p, iid: &iid, number: number as u64, height: height, ctype: &ct, body: &body,
                                      pieces: 1, txid: &n.txid, landed: landed.clone(), reinscription: n.reinscription })?;
             }
         }
@@ -860,212 +878,253 @@ impl Indexer for OrdIndexer {
         ord_start(p).unwrap_or(u32::MAX)
     }
     fn connect(&self, ctx: &BlockCtx) -> Result<()> {
+        let hash = ctx.block.header.hash();
         if dialect(ctx.params) == Dialect::Ord {
-            return self.connect_ord(ctx);
+            return self.connect_ord(ctx.l, ctx.params, ctx.height, &hash, &ctx.block.txs, ctx.prevouts);
         }
-        let p = ctx.params;
-        let c = p.chain_no;
-        let d = dialect(p);
-        let l = ctx.l;
-        let mut lines = String::new();
-        let mut moves = String::new();
-        let mut births = 0u32;
-        let mut next = l.get(STATE, &k(c, b"next"))?.map(|v| be_u64(&v, 0)).unwrap_or(0);
-        // The type rows (once built on this chain): the block's new inscriptions are added.
-        let mut types = crate::ordtypes::trim(l, c, next)?;
-        let mut typed = false;
+        let mut f = self.begin(ctx.l, ctx.params.chain_no)?;
         for (pos, tx) in ctx.block.txs.iter().enumerate() {
             if tx.is_coinbase() {
                 continue;
             }
-            let txid = tx.txid;
-            let in0 = &tx.inputs[0];
-            // Fingerprint: every genesis piece ("ord", count, ctype on input 0), whatever its fate.
-            if let Some(ct) = genesis_ctype(&in0.script_sig, d) {
-                lines.push_str(&format!("{}i0:0:{}\n", txid.to_hex(), hex::encode(ct)));
-            }
-            // 1. Envelope: continue a pending chain, or start a new one.
-            let mut done: Option<Complete> = None;
-            if let Some(mut pend) = get_pending(l, c, &in0.prevout.txid)? {
-                if let Some(r) = more(&in0.script_sig, pend.left, d) {
-                    let kept = keep_body(&pend.ct, pend.size);
-                    pend.size += r.body.len() as u64;
-                    if keep_body(&pend.ct, pend.size) {
-                        put_piece(l, c, &pend.origin, pend.pieces, &r.body)?;
-                    } else if kept {
-                        drop_body(l, c, &pend.origin)?;
-                    }
-                    put_tx(l, c, &pend.origin, pend.pieces, &txid)?;
-                    pend.pieces += 1;
-                    pend.left = r.left;
-                    l.del(PENDING, &k(c, &in0.prevout.txid.0))?;
-                    if r.left == 0 {
-                        pend.body = if keep_body(&pend.ct, pend.size) { take_body(l, c, &pend)? } else { Vec::new() };
-                        pend.txs = take_txs(l, c, &pend)?;
-                        done = Some(Complete { p: pend, tags: r.tags, single: false });
-                    } else {
-                        put_pending(l, c, &txid, &pend)?;
-                    }
+            let value = |j: usize| Ok(ctx.prevouts[pos].get(j).map(|x| x.value).unwrap_or(0));
+            self.connect_tx(&mut f, ctx.l, ctx.params, ctx.height, pos, tx, &value)?;
+        }
+        self.end(f, ctx.l, ctx.params.chain_no, ctx.height, &hash)
+    }
+    fn bulk(&self) -> Option<&dyn Bulk> {
+        Some(self)
+    }
+}
+
+/// A scriptSig-ord block being folded in: what its transactions add up to.
+struct Frame {
+    lines: String,
+    moves: String,
+    births: u32,
+    next: u64,
+    /// The type rows (once built on this chain): the block's new inscriptions are added.
+    types: Option<crate::ordtypes::Meta>,
+    typed: bool,
+}
+
+impl OrdIndexer {
+    fn begin(&self, l: &Logged, c: u16) -> Result<Frame> {
+        let next = l.get(STATE, &k(c, b"next"))?.map(|v| be_u64(&v, 0)).unwrap_or(0);
+        Ok(Frame { lines: String::new(), moves: String::new(), births: 0, next, types: crate::ordtypes::trim(l, c, next)?, typed: false })
+    }
+
+    /// One transaction (never the coinbase) of a scriptSig-ord block, at position `pos`. `value(j)`: the value of the
+    /// coin its input `j` spends. The walk and the bulk build both come through here: a transaction that neither
+    /// carries an envelope piece on input 0 ([`scriptsig_candidate`]) nor spends a coin with rows in `ord.v1.loc`
+    /// changes nothing, so the bulk build leaves those out.
+    #[allow(clippy::too_many_arguments)]
+    fn connect_tx(&self, f: &mut Frame, l: &Logged, p: &ChainParams, height: u32, pos: usize, tx: &Tx, value: &dyn Fn(usize) -> Result<u64>) -> Result<()> {
+        let c = p.chain_no;
+        let d = dialect(p);
+        let txid = tx.txid;
+        let in0 = &tx.inputs[0];
+        // Fingerprint: every genesis piece ("ord", count, ctype on input 0), whatever its fate.
+        if let Some(ct) = genesis_ctype(&in0.script_sig, d) {
+            f.lines.push_str(&format!("{}i0:0:{}\n", txid.to_hex(), hex::encode(ct)));
+        }
+        // 1. Envelope: continue a pending chain, or start a new one.
+        let mut done: Option<Complete> = None;
+        if let Some(mut pend) = get_pending(l, c, &in0.prevout.txid)? {
+            if let Some(r) = more(&in0.script_sig, pend.left, d) {
+                let kept = keep_body(&pend.ct, pend.size);
+                pend.size += r.body.len() as u64;
+                if keep_body(&pend.ct, pend.size) {
+                    put_piece(l, c, &pend.origin, pend.pieces, &r.body)?;
+                } else if kept {
+                    drop_body(l, c, &pend.origin)?;
                 }
-            } else if let Some((_, ct, r)) = start(&in0.script_sig, d) {
-                let mut pend = Pending {
-                    ct,
-                    left: r.left,
-                    size: r.body.len() as u64,
-                    pieces: 1,
-                    origin: txid,
-                    txs: vec![txid.to_hex()],
-                    body: Vec::new(),
-                };
+                put_tx(l, c, &pend.origin, pend.pieces, &txid)?;
+                pend.pieces += 1;
+                pend.left = r.left;
+                l.del(PENDING, &k(c, &in0.prevout.txid.0))?;
                 if r.left == 0 {
-                    pend.body = r.body;
-                    done = Some(Complete { p: pend, tags: r.tags, single: true });
+                    pend.body = if keep_body(&pend.ct, pend.size) { take_body(l, c, &pend)? } else { Vec::new() };
+                    pend.txs = take_txs(l, c, &pend)?;
+                    done = Some(Complete { p: pend, tags: r.tags, single: false });
                 } else {
-                    if keep_body(&pend.ct, pend.size) {
-                        put_piece(l, c, &txid, 0, &r.body)?;
-                    }
                     put_pending(l, c, &txid, &pend)?;
                 }
             }
-            // A completed inscription is new unless its id is already indexed.
-            let mut birth: Option<([u8; 36], Complete)> = None;
-            if let Some(cm) = done {
-                let iid = iid_bytes(&cm.p.origin, 0);
-                if l.get(IDS, &k(c, &iid))?.is_none() {
-                    birth = Some((iid, cm));
+        } else if let Some((_, ct, r)) = start(&in0.script_sig, d) {
+            let mut pend = Pending {
+                ct,
+                left: r.left,
+                size: r.body.len() as u64,
+                pieces: 1,
+                origin: txid,
+                txs: vec![txid.to_hex()],
+                body: Vec::new(),
+            };
+            if r.left == 0 {
+                pend.body = r.body;
+                done = Some(Complete { p: pend, tags: r.tags, single: true });
+            } else {
+                if keep_body(&pend.ct, pend.size) {
+                    put_piece(l, c, &txid, 0, &r.body)?;
                 }
+                put_pending(l, c, &txid, &pend)?;
             }
+        }
+        // A completed inscription is new unless its id is already indexed.
+        let mut birth: Option<([u8; 36], Complete)> = None;
+        if let Some(cm) = done {
+            let iid = iid_bytes(&cm.p.origin, 0);
+            if l.get(IDS, &k(c, &iid))?.is_none() {
+                birth = Some((iid, cm));
+            }
+        }
 
-            // 2. Locations: inscriptions carried by the inputs, then the birth (offset 0, last).
-            let mut carried: Vec<(u64, [u8; 36])> = Vec::new();
-            // Where each carried inscription came from, by id (the first input carrying it). A map, not a list searched
-            // per inscription: a sweep of an output holding hundreds of thousands of inscriptions made that search
-            // quadratic, and the JB20B's Dogecoin sat on one block for hours (2026-11-17, block 6461721 on).
-            let mut from: std::collections::HashMap<[u8; 36], Hash256> = std::collections::HashMap::new();
-            let mut base = 0u64;
-            for (j, input) in tx.inputs.iter().enumerate() {
-                for (key, _) in l.scan(LOC, &loc_prefix(c, &input.prevout.txid, input.prevout.vout))? {
-                    let n = key.len();
-                    let off = u64::from_be_bytes(key[n - 44..n - 36].try_into().unwrap());
-                    let mut iid = [0u8; 36];
-                    iid.copy_from_slice(&key[n - 36..]);
-                    l.del(LOC, &key)?;
-                    carried.push((base + off, iid));
-                    from.entry(iid).or_insert(input.prevout.txid);
-                }
-                base += ctx.prevouts[pos].get(j).map(|x| x.value).unwrap_or(0);
+        // 2. Locations: inscriptions carried by the inputs, then the birth (offset 0, last).
+        let mut carried: Vec<(u64, [u8; 36])> = Vec::new();
+        // Where each carried inscription came from, by id (the first input carrying it). A map, not a list searched
+        // per inscription: a sweep of an output holding hundreds of thousands of inscriptions made that search
+        // quadratic, and the JB20B's Dogecoin sat on one block for hours (2026-11-17, block 6461721 on).
+        let mut from: std::collections::HashMap<[u8; 36], Hash256> = std::collections::HashMap::new();
+        // (input, offset in it, id) of each; an input's place in the transaction's value is the sum of the inputs
+        // before it, so input values are asked for only up to the last input that carries something (the bulk build
+        // looks each one up; most moves carry on input 0 and need none).
+        let mut found: Vec<(usize, u64, [u8; 36])> = Vec::new();
+        for (j, input) in tx.inputs.iter().enumerate() {
+            for (key, _) in l.scan(LOC, &loc_prefix(c, &input.prevout.txid, input.prevout.vout))? {
+                let n = key.len();
+                let off = u64::from_be_bytes(key[n - 44..n - 36].try_into().unwrap());
+                let mut iid = [0u8; 36];
+                iid.copy_from_slice(&key[n - 36..]);
+                l.del(LOC, &key)?;
+                found.push((j, off, iid));
+                from.entry(iid).or_insert(input.prevout.txid);
             }
-            let mut all = carried.clone();
-            if let Some((iid, _)) = &birth {
-                all.push((0, *iid));
+        }
+        let mut base = 0u64;
+        let mut valued = 0usize;
+        for (j, off, iid) in found {
+            while valued < j {
+                base += value(valued)?;
+                valued += 1;
             }
-            all.sort_by_key(|x| x.0); // stable: input order kept, the birth last among equals
-            let mut ends = Vec::with_capacity(tx.outputs.len());
-            let mut e = 0u64;
-            for o in &tx.outputs {
-                e += o.value;
-                ends.push(e);
-            }
-            // Parents (pepecoin, single-tx envelopes): indexed and carried here -> output 1, offset 0.
-            let mut parents: Vec<[u8; 36]> = Vec::new();
-            if let Some((_, cm)) = &birth {
-                if d == Dialect::Pepecoin && cm.single {
-                    for (key, v) in &cm.tags {
-                        if key.as_slice() == b"parent" {
-                            if let Some(pid) = id_from_tag(v).and_then(|s| parse_iid(&s)) {
-                                if carried.iter().any(|x| x.1 == pid) && !parents.contains(&pid) && l.get(IDS, &k(c, &pid))?.is_some() {
-                                    parents.push(pid);
-                                }
+            carried.push((base + off, iid));
+        }
+        let mut all = carried.clone();
+        if let Some((iid, _)) = &birth {
+            all.push((0, *iid));
+        }
+        all.sort_by_key(|x| x.0); // stable: input order kept, the birth last among equals
+        let mut ends = Vec::with_capacity(tx.outputs.len());
+        let mut e = 0u64;
+        for o in &tx.outputs {
+            e += o.value;
+            ends.push(e);
+        }
+        // Parents (pepecoin, single-tx envelopes): indexed and carried here -> output 1, offset 0.
+        let mut parents: Vec<[u8; 36]> = Vec::new();
+        if let Some((_, cm)) = &birth {
+            if d == Dialect::Pepecoin && cm.single {
+                for (key, v) in &cm.tags {
+                    if key.as_slice() == b"parent" {
+                        if let Some(pid) = id_from_tag(v).and_then(|s| parse_iid(&s)) {
+                            if carried.iter().any(|x| x.1 == pid) && !parents.contains(&pid) && l.get(IDS, &k(c, &pid))?.is_some() {
+                                parents.push(pid);
                             }
                         }
                     }
-                }
-            }
-            let bid = birth.as_ref().map(|b| b.0);
-            let mut landed: Option<String> = None;
-            for (pp, iid) in &all {
-                let is_birth = Some(*iid) == bid;
-                let to = if parents.contains(iid) && tx.outputs.len() > 1 {
-                    Some((1u32, 0u64))
-                } else {
-                    ends.iter().position(|end| pp < end).map(|kk| (kk as u32, pp - if kk == 0 { 0 } else { ends[kk - 1] }))
-                };
-                let s = iid_str(iid);
-                match to {
-                    Some((vout, off)) => {
-                        l.put(LOC, &loc_key(c, &txid, vout, off, iid), &[])?;
-                        l.put(AT, &k(c, iid), &at_val(&txid, vout, off))?;
-                        moves.push_str(&format!("{} {s} {}:{vout}:{off}\n", if is_birth { "B" } else { "M" }, txid.to_hex()));
-                        if !self.hooks.is_empty() {
-                            let who = holder(p, &tx.outputs[vout as usize].script_pubkey);
-                            if is_birth {
-                                landed = Some(who);
-                            } else if let Some(ft) = from.get(iid) {
-                                for h in &self.hooks {
-                                    h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: Some(who.clone()) })?;
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        l.del(AT, &k(c, iid))?;
-                        if !is_birth {
-                            if let Some(mut row) = l.get(INSC, &k(c, iid))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) {
-                                row["burned"] = json!(ctx.height);
-                                l.put(INSC, &k(c, iid), row.to_string().as_bytes())?;
-                            }
-                        }
-                        moves.push_str(&format!("X {s}\n"));
-                        if !is_birth {
-                            if let Some(ft) = from.get(iid) {
-                                for h in &self.hooks {
-                                    h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: None })?;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. The new inscription's row.
-            if let Some((iid, cm)) = birth {
-                let number = next;
-                next += 1;
-                births += 1;
-                let ct = String::from_utf8_lossy(&cm.p.ct).into_owned();
-                let mut row = json!({"n": number, "h": ctx.height, "p": pos, "ct": ct, "size": cm.p.size,
-                                     "pieces": cm.p.pieces, "txs": cm.p.txs});
-                if let Some(pr) = protocol_of(&cm.p.body) {
-                    row["proto"] = json!(pr);
-                }
-                let dkey: &[u8] = if d == Dialect::Pepecoin { b"delegate" } else { b"\x0b" };
-                if let Some(dl) = cm.tags.iter().find(|t| t.0 == dkey).and_then(|t| id_from_tag(&t.1)) {
-                    row["delegate"] = json!(dl);
-                }
-                if let Some(pid) = parents.first() {
-                    row["parent"] = json!(iid_str(pid));
-                }
-                if carried.iter().any(|x| x.0 == 0) {
-                    row["re"] = json!(1);
-                }
-                if !all.iter().any(|x| x.1 == iid && x.0 < e) {
-                    row["burned"] = json!(ctx.height);
-                }
-                l.put(IDS, &k(c, &iid), &number.to_be_bytes())?;
-                if self.keeps(number) {
-                    l.put(INSC, &k(c, &iid), row.to_string().as_bytes())?;
-                    l.put(NUM, &KeyBuf::new().u16(c).u64(number).done(), &iid)?;
-                    if let Some(m) = types.as_mut() {
-                        crate::ordtypes::add(l, c, m, number, &ct)?;
-                        typed = true;
-                    }
-                }
-                for h in &self.hooks {
-                    h.born(l, c, &Born { params: p, iid: &iid, number, height: ctx.height, ctype: &ct, body: &cm.p.body,
-                                         pieces: cm.p.pieces, txid: &txid, landed: landed.clone(), reinscription: row.get("re").is_some() })?;
                 }
             }
         }
+        let bid = birth.as_ref().map(|b| b.0);
+        let mut landed: Option<String> = None;
+        for (pp, iid) in &all {
+            let is_birth = Some(*iid) == bid;
+            let to = if parents.contains(iid) && tx.outputs.len() > 1 {
+                Some((1u32, 0u64))
+            } else {
+                ends.iter().position(|end| pp < end).map(|kk| (kk as u32, pp - if kk == 0 { 0 } else { ends[kk - 1] }))
+            };
+            let s = iid_str(iid);
+            match to {
+                Some((vout, off)) => {
+                    l.put(LOC, &loc_key(c, &txid, vout, off, iid), &[])?;
+                    l.put(AT, &k(c, iid), &at_val(&txid, vout, off))?;
+                    f.moves.push_str(&format!("{} {s} {}:{vout}:{off}\n", if is_birth { "B" } else { "M" }, txid.to_hex()));
+                    if !self.hooks.is_empty() {
+                        let who = holder(p, &tx.outputs[vout as usize].script_pubkey);
+                        if is_birth {
+                            landed = Some(who);
+                        } else if let Some(ft) = from.get(iid) {
+                            for h in &self.hooks {
+                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: Some(who.clone()) })?;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    l.del(AT, &k(c, iid))?;
+                    if !is_birth {
+                        if let Some(mut row) = l.get(INSC, &k(c, iid))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) {
+                            row["burned"] = json!(height);
+                            l.put(INSC, &k(c, iid), row.to_string().as_bytes())?;
+                        }
+                    }
+                    f.moves.push_str(&format!("X {s}\n"));
+                    if !is_birth {
+                        if let Some(ft) = from.get(iid) {
+                            for h in &self.hooks {
+                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: None })?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. The new inscription's row.
+        if let Some((iid, cm)) = birth {
+            let number = f.next;
+            f.next += 1;
+            f.births += 1;
+            let ct = String::from_utf8_lossy(&cm.p.ct).into_owned();
+            let mut row = json!({"n": number, "h": height, "p": pos, "ct": ct, "size": cm.p.size,
+                                 "pieces": cm.p.pieces, "txs": cm.p.txs});
+            if let Some(pr) = protocol_of(&cm.p.body) {
+                row["proto"] = json!(pr);
+            }
+            let dkey: &[u8] = if d == Dialect::Pepecoin { b"delegate" } else { b"\x0b" };
+            if let Some(dl) = cm.tags.iter().find(|t| t.0 == dkey).and_then(|t| id_from_tag(&t.1)) {
+                row["delegate"] = json!(dl);
+            }
+            if let Some(pid) = parents.first() {
+                row["parent"] = json!(iid_str(pid));
+            }
+            if carried.iter().any(|x| x.0 == 0) {
+                row["re"] = json!(1);
+            }
+            if !all.iter().any(|x| x.1 == iid && x.0 < e) {
+                row["burned"] = json!(height);
+            }
+            l.put(IDS, &k(c, &iid), &number.to_be_bytes())?;
+            if self.keeps(number) {
+                l.put(INSC, &k(c, &iid), row.to_string().as_bytes())?;
+                l.put(NUM, &KeyBuf::new().u16(c).u64(number).done(), &iid)?;
+                if let Some(m) = f.types.as_mut() {
+                    crate::ordtypes::add(l, c, m, number, &ct)?;
+                    f.typed = true;
+                }
+            }
+            for h in &self.hooks {
+                h.born(l, c, &Born { params: p, iid: &iid, number, height: height, ctype: &ct, body: &cm.p.body,
+                                     pieces: cm.p.pieces, txid: &txid, landed: landed.clone(), reinscription: row.get("re").is_some() })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn end(&self, f: Frame, l: &Logged, c: u16, height: u32, hash: &Hash256) -> Result<()> {
+        let Frame { lines, moves, births, next, types, typed } = f;
         if births > 0 || !lines.is_empty() || !moves.is_empty() {
             l.put(STATE, &k(c, b"next"), &next.to_be_bytes())?;
         }
@@ -1073,17 +1132,74 @@ impl Indexer for OrdIndexer {
             crate::ordtypes::save(l, c, m)?;
         }
         // Fingerprint inputs for this block (dx).
-        let line: [u8; 32] = Sha256::digest(format!("{}\n{lines}", ctx.block.header.hash().to_hex()).as_bytes()).into();
+        let line: [u8; 32] = Sha256::digest(format!("{}\n{lines}", hash.to_hex()).as_bytes()).into();
         let mv: [u8; 32] = Sha256::digest(moves.as_bytes()).into();
         let mut v = line.to_vec();
         v.extend_from_slice(&mv);
         v.extend_from_slice(&(lines.lines().count() as u32).to_be_bytes());
-        l.put(BLOCK, &KeyBuf::new().u16(c).u32(ctx.height).done(), &v)?;
+        l.put(BLOCK, &KeyBuf::new().u16(c).u32(height).done(), &v)?;
         Ok(())
     }
 }
 
+/// Whether a transaction's input 0 can be an envelope piece of a scriptSig-ord chain: a genesis piece ("ord", count,
+/// content type, ...) or a later piece (its first push is the countdown number, at most 8 bytes). Wider than what
+/// [`start`], [`genesis_ctype`] and [`more`] accept, never narrower.
+pub fn scriptsig_candidate(tx: &Tx, d: Dialect) -> bool {
+    let Some(in0) = tx.inputs.first() else { return false };
+    match push_datas(&in0.script_sig, d) {
+        Some(p) => (p.len() >= 3 && p[0] == b"ord") || (p.len() >= 2 && p[0].len() <= 8),
+        None => false,
+    }
+}
+
+/// The bulk build (arcade_chaindb::ixbulk, docs/INDEXINIT.md §2.2): the same per-transaction code as the walk, over
+/// only the transactions that matter.
+impl Bulk for OrdIndexer {
+    fn candidate(&self, p: &ChainParams, tx: &Tx) -> bool {
+        match dialect(p) {
+            Dialect::Ord => !crate::ordwit::envelopes(tx).is_empty(),
+            d => scriptsig_candidate(tx, d),
+        }
+    }
+    fn live_table(&self) -> &'static str {
+        LOC
+    }
+    /// scriptSig ord reads a transaction's id, the coins it spends, its outputs and input 0's script (`connect_tx`),
+    /// and a transaction that is no candidate has no envelope piece there (`start`, `more` and `genesis_ctype` say no
+    /// to an empty script as they do to its real one). Bitcoin-kind ord reads whole blocks with their prevouts.
+    fn slim(&self, p: &ChainParams) -> bool {
+        dialect(p) != Dialect::Ord
+    }
+    fn connect_sparse(&self, ctx: &SparseCtx) -> Result<()> {
+        let p = ctx.params;
+        if dialect(p) == Dialect::Ord {
+            // Bitcoin-kind ord places inscriptions by every input's value and sends what goes to a fee to the
+            // coinbase: once anything in a block matters, the whole block is read as the walk reads it. A block
+            // nothing matters in is the walk's code over no transactions (its block line and nothing else).
+            if ctx.txs.is_empty() {
+                return self.connect_ord(ctx.l, p, ctx.height, &ctx.hash, &[], &[]);
+            }
+            let (blk, prevouts) = (ctx.whole)()?;
+            return self.connect_ord(ctx.l, p, ctx.height, &ctx.hash, &blk.txs, &prevouts);
+        }
+        let mut f = self.begin(ctx.l, p.chain_no)?;
+        for (pos, tx) in ctx.txs {
+            if tx.is_coinbase() {
+                continue;
+            }
+            let value = |j: usize| (ctx.value)(&tx.inputs[j].prevout);
+            self.connect_tx(&mut f, ctx.l, p, ctx.height, *pos as usize, tx, &value)?;
+        }
+        self.end(f, ctx.l, p.chain_no, ctx.height, &ctx.hash)
+    }
+}
+
 // ---------------- reads ----------------
+//
+// The settled rows of `ord.v1.num`, `.ids`, `.insc` and `.block` may also be in index files
+// (docs/INDEXFILES.md §9): these readers go through ChainDb::ord_read, which asks the table
+// first and the files only where a table was trimmed of its settled rows.
 
 /// iid bytes for "<txid>i<n>", "<txid>" (i0) or an inscription number.
 pub fn resolve(db: &ChainDb, c: u16, id: &str) -> Option<[u8; 36]> {
@@ -1094,7 +1210,7 @@ pub fn resolve(db: &ChainDb, c: u16, id: &str) -> Option<[u8; 36]> {
         return Some(iid_bytes(&Hash256::from_hex(id).ok()?, 0));
     }
     let n: u64 = id.parse().ok()?;
-    let v = db.store(c).read(|r| r.get(NUM, &KeyBuf::new().u16(c).u64(n).done())).ok()??;
+    let v = db.ord_read(c, |o| o.num(n)).ok()??;
     v.as_slice().try_into().ok()
 }
 
@@ -1102,7 +1218,7 @@ pub fn resolve(db: &ChainDb, c: u16, id: &str) -> Option<[u8; 36]> {
 pub fn inscription(db: &ChainDb, p: &ChainParams, id: &str) -> Option<Value> {
     let c = p.chain_no;
     let iid = resolve(db, c, id)?;
-    let mut v: Value = serde_json::from_slice(&db.store(c).read(|r| r.get(INSC, &k(c, &iid))).ok()??).ok()?;
+    let mut v: Value = serde_json::from_slice(&db.ord_read(c, |o| o.insc(&iid)).ok()??).ok()?;
     v["id"] = json!(iid_str(&iid));
     if let Some(at) = db.store(c).read(|r| r.get(AT, &k(c, &iid))).ok().flatten() {
         let mut t = [0u8; 32];
@@ -1232,18 +1348,25 @@ pub fn chunk(db: &ChainDb, p: &ChainParams, n: u32) -> Option<(String, u32)> {
     let base = ord_start(p)? + n * 100;
     let mut cat = String::with_capacity(6400);
     let mut births = 0;
-    for h in base..base + 100 {
-        let v = db.store(p.chain_no).read(|r| r.get(BLOCK, &KeyBuf::new().u16(p.chain_no).u32(h).done())).ok()??;
+    let lines = db.ord_read(p.chain_no, |o| (base..base + 100).map(|h| o.block(h)).collect::<Result<Vec<_>>>()).ok()?;
+    for v in lines {
+        let v = v?;
         cat.push_str(&hex::encode(&v[..32]));
-        births += u32::from_be_bytes(v[64..68].try_into().ok()?);
+        births += u32::from_be_bytes(v.get(64..68)?.try_into().ok()?);
     }
     Some((hex::encode(Sha256::digest(cat.as_bytes())), births))
 }
 
+/// Block `height`'s ord line (line sha256 | moves sha256 | genesis pieces u32), when the ord
+/// index has read it.
+pub fn block_line(db: &ChainDb, c: u16, height: u32) -> Option<Vec<u8>> {
+    db.ord_read(c, |o| o.block(height)).ok()?.filter(|v| v.len() >= 68)
+}
+
 /// An inscription's number, whether or not its record is held here.
 pub fn number_of(db: &ChainDb, c: u16, iid: &[u8; 36]) -> Option<u64> {
-    let v = db.store(c).read(|r| r.get(IDS, &k(c, iid))).ok()??;
-    Some(u64::from_be_bytes(v[..8].try_into().ok()?))
+    let v = db.ord_read(c, |o| o.ids(iid)).ok()??;
+    Some(u64::from_be_bytes(v.get(..8)?.try_into().ok()?))
 }
 
 /// (number, content type) of inscriptions numbered lo..hi kept here, in one snapshot (a
@@ -1252,25 +1375,21 @@ pub fn content_types(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String
     if hi <= lo {
         return Vec::new();
     }
-    let pre = KeyBuf::new().u16(c).done();
     let mut out = Vec::new();
-    db.store(c)
-        .read(|r| {
-            let after = KeyBuf::new().u16(c).u64(lo.saturating_sub(1)).done();
-            let rows = r.scan_after(NUM, &pre, (lo > 0).then_some(&after[..]), (hi - lo) as usize)?;
-            for (key, iid) in rows {
-                let n = be_u64(&key, 2);
-                if n >= hi {
-                    break;
-                }
-                if let Some(v) = r.get(INSC, &k(c, &iid))? {
-                    let ct = serde_json::from_slice::<Value>(&v).ok().and_then(|v| v["ct"].as_str().map(String::from)).unwrap_or_default();
-                    out.push((n, ct));
-                }
+    db.ord_read(c, |o| {
+        let rows = o.nums_after((lo > 0).then(|| lo - 1), (hi - lo) as usize)?;
+        for (n, iid) in rows {
+            if n >= hi {
+                break;
             }
-            Ok(())
-        })
-        .ok();
+            if let Some(v) = o.insc(&iid)? {
+                let ct = serde_json::from_slice::<Value>(&v).ok().and_then(|v| v["ct"].as_str().map(String::from)).unwrap_or_default();
+                out.push((n, ct));
+            }
+        }
+        Ok(())
+    })
+    .ok();
     out
 }
 
@@ -1436,6 +1555,12 @@ mod tests {
         let got = read_from_txs(ltc, &format!("{}i0", t.txid.to_hex()), &[t.txid], &getl).unwrap();
         assert_eq!((got.ctype.as_str(), got.body.as_slice()), ("image/png", &b"PNG!"[..]));
         assert!(read_from_txs(ltc, &format!("{}i1", t.txid.to_hex()), &[t.txid], &getl).unwrap_err().contains("no such envelope"));
+    }
+
+    #[test]
+    fn index_files_know_these_tables() {
+        use arcade_chaindb::ixord;
+        assert_eq!([ixord::INSC, ixord::NUM, ixord::IDS, ixord::BLOCK, ixord::INDEXER], [INSC, NUM, IDS, BLOCK, "ord.v1"]);
     }
 
     #[test]

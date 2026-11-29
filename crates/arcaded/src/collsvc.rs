@@ -59,11 +59,12 @@ fn pass_note(summary: String, pass: &collreg::Pass, ord_at: u32, tip: u32) -> No
     Note { detail: d, done, pct }
 }
 
-/// How long to wait before the next pass: back soon while a batch left rows to read (a short
-/// pause, so the chain thread's writes get their turns), a few seconds while something changed,
-/// 30 s once caught up.
+/// How long to wait before the next pass: straight on while a batch left rows to read (a yield
+/// only: the passes read in their own short snapshots, so the chain thread's writes are never
+/// held up, and a catch-up of thousands of pages spends no time asleep), a few seconds while
+/// something changed, 30 s once caught up.
 fn pause(more: bool, busy: bool) -> Duration {
-    Duration::from_millis(if more { 250 } else if busy { 2_000 } else { 30_000 })
+    Duration::from_millis(if more { 5 } else if busy { 2_000 } else { 30_000 })
 }
 
 fn summary(node: &Node, p: &ChainParams) -> String {

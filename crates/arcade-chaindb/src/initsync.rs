@@ -11,7 +11,9 @@
 //!    order from any source and STORED ONLY ([`ChainDb::init_store`]): it must be the block we
 //!    asked for, rebuild byte-identically, match its header's merkle root and, where SegWit is
 //!    on, its witness commitment. No coins, no indexes. Then headers again: the two phases
-//!    repeat until a headers round finds nothing new and no header lacks its block.
+//!    repeat until a headers round (with agreement) finds every block the build needs stored
+//!    ([`Lacking::ready`]: the newest, above the build's height, are the normal sync's). The
+//!    daemon also stores blocks of the headers stored so far while a headers round runs.
 //! 3. **build** ([`ChainDb::init_build`]): the stored blocks join the main chain, the tx index
 //!    is written in one sorted pass, the coin set is derived from the blocks (the re-check's
 //!    Replay / DiskReplay) while the chain's rules are checked over them on every core
@@ -267,6 +269,40 @@ impl BlockSource for Located<'_, '_> {
     }
 }
 
+/// What the best header chain above the tip still lacks ([`ChainDb::init_lacking`]).
+#[derive(Debug, Default, Clone)]
+pub struct Lacking {
+    /// The tip's height (the path starts above it) and the best header's.
+    pub tip: u32,
+    pub best: u32,
+    /// Blocks not stored yet: (height, hash), lowest first.
+    pub missing: Vec<(u32, Hash256)>,
+}
+
+impl Lacking {
+    /// The missing blocks at heights up to `upto` (None: all), lowest first.
+    pub fn upto(&self, upto: Option<u32>) -> Vec<Hash256> {
+        self.missing.iter().filter(|(h, _)| upto.is_none_or(|u| *h <= u)).map(|(_, x)| *x).collect()
+    }
+
+    /// The height a build with `tail` builds to now ([`ChainDb::init_build`]: best - tail; the
+    /// tip when the best header is no more than `tail` above it, nothing to build).
+    pub fn build_to(&self, tail: u32) -> u32 {
+        self.best.saturating_sub(tail).max(self.tip)
+    }
+
+    /// Whether a build with `tail` can start: every block up to [`Lacking::build_to`] is stored,
+    /// and those still missing are the top ones only (a run up to the best header). The normal
+    /// sync fetches those after the build, in height order, so the block numbers stay in height
+    /// order as an init install leaves them (a gap lower down is filled first, here).
+    pub fn ready(&self, tail: u32) -> bool {
+        match self.missing.first() {
+            None => true,
+            Some((low, _)) => *low > self.build_to(tail) && self.missing.len() as u64 == u64::from(self.best - low) + 1,
+        }
+    }
+}
+
 /// What a store-only batch did.
 #[derive(Debug, Default)]
 pub struct Stored {
@@ -284,6 +320,8 @@ pub struct Built {
     pub txs: u64,
     pub coins: u64,
     pub rules_checked: u64,
+    /// What this build's rules check counted, every part of it (None: nothing checked here).
+    pub rules: Option<crate::rules::Report>,
     pub on_disk: bool,
     /// Blocks the rules refused, dropped to be fetched again: the phase is back at blocks.
     pub refetch: usize,
@@ -458,14 +496,55 @@ impl ChainDb {
 
     /// [`ChainDb::init_missing`] at heights up to `upto` (None: all).
     pub fn init_missing_upto(&self, c: u16, upto: Option<u32>) -> Result<Vec<Hash256>> {
+        Ok(self.init_lacking(c)?.upto(upto))
+    }
+
+    /// What the best header chain above the tip still lacks, in one walk down it.
+    pub fn init_lacking(&self, c: u16) -> Result<Lacking> {
         let tip = self.tip(c)?.map(|t| t.height).unwrap_or(0);
-        Ok(self
-            .init_path(c)?
-            .into_iter()
-            .enumerate()
-            .filter(|(i, (_, b))| *b == 0 && upto.is_none_or(|u| tip + 1 + *i as u32 <= u))
-            .map(|(_, (h, _))| h)
-            .collect())
+        let path = self.init_path(c)?;
+        let missing = path.iter().enumerate().filter(|(_, (_, b))| *b == 0).map(|(i, (h, _))| (tip + 1 + i as u32, *h)).collect();
+        Ok(Lacking { tip, best: tip + path.len() as u32, missing })
+    }
+
+    /// Blocks not stored yet at heights `from..=to` of the best header chain, lowest first: one
+    /// walk down from the best header to `from` (not the whole chain), so it is cheap for a
+    /// range near the best header. Used while a headers round still runs (blocks stored while
+    /// the headers come in); empty before any header.
+    pub fn init_missing_range(&self, c: u16, from: u32, to: u32) -> Result<Vec<Hash256>> {
+        let Some(best) = self.best_header(c)? else { return Ok(vec![]) };
+        let from = from.max(1);
+        self.store(c).read(|r| {
+            let mut out = Vec::new();
+            let mut h = best;
+            let mut rec = header_rec(r, c, &h)?.ok_or_else(|| err("best header missing"))?;
+            while rec.height >= from {
+                if rec.height <= to && rec.b == 0 {
+                    out.push(h);
+                }
+                h = rec.header.prev;
+                rec = header_rec(r, c, &h)?.ok_or_else(|| err("a header's parent is missing"))?;
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
+    /// Blocks stored above the tip, and how far the best header is above it, without a walk down
+    /// the headers (status asks often, and a walk down millions of headers on a busy drive took
+    /// minutes): the block count of the chain's own file (a table stat) less the connected
+    /// ones. Off-chain bodies (a branch left between rounds) count too, so it is capped at the
+    /// total. None for a chain kept in the shared file, whose block count holds other chains'.
+    pub fn init_stored_count(&self, c: u16) -> Option<(u64, u64)> {
+        if !self.has_own_file(c) {
+            return None;
+        }
+        let tip = self.tip(c).ok()?.map(|t| t.height as u64);
+        let best = self.best_header(c).ok()?.and_then(|h| self.header(c, &h).ok().flatten()).map(|r| r.height as u64).unwrap_or(0);
+        let Some(tip) = tip else { return Some((0, best)) };
+        let n = self.store(c).count(BLOCK_META).ok()?;
+        let total = best.saturating_sub(tip);
+        Some((n.saturating_sub(tip + 1).min(total), total))
     }
 
     /// One headers round: headers from every source until each has nothing new (a source that
@@ -749,6 +828,149 @@ impl ChainDb {
             done.insert("main".into());
         }
         stopped(stop)?;
+        let rules_on = (params.value_rules.is_some() || params.block_rules.is_some()) && !done.contains("rules");
+        let mut rules_from = self.state_text(c, INIT_RULES_TO)?.and_then(|s| s.parse::<u32>().ok()).map(|h| h + 1).unwrap_or(1).max(tip.height + 1);
+        // 2 + 3 in one read of the blocks (crate::initpass): the tx index, the rules check and
+        //    the coin set; what it can't finish (a coin set over its budget) the steps below do.
+        let mut from_pass: Option<PassResults> = None;
+        let mut checked_before = 0u64;
+        // The part of the rules the one pass checked when the rest goes the older way.
+        let mut first_part: Option<crate::rules::Report> = None;
+        if from_pass.is_none() && self.init_one_pass_on() && ((rules_on && rules_from <= to) || !done.contains("coins")) {
+            let plan = crate::initpass::Plan {
+                from: 1,
+                to,
+                txs_from: (!done.contains("txs")).then_some(tip.height + 1),
+                rules_from: (rules_on && rules_from <= to).then_some(rules_from),
+                coins: !done.contains("coins"),
+                budget,
+                threads,
+                all_scripts: crate::rules::verify_all_scripts(),
+                join: self.init_join_on().then(|| tmp.join("join")),
+                feed: None,
+            };
+            note("build: one pass over the blocks".into());
+            let p = self.init_pass(params, &plan, &tmp.join("txs"), stop, &mut |s: String| note(format!("build: {s}")))?;
+            if p.stopped {
+                if let Some(r) = &p.rules {
+                    let done_to = p.deferred.first().map(|h| h - 1).unwrap_or(r.done_to).min(r.done_to);
+                    if done_to >= rules_from {
+                        self.set_state_text(c, INIT_RULES_TO, Some(&done_to.to_string()))?;
+                    }
+                }
+                return Err(err("stopped"));
+            }
+            self.init_timed(c, &mut out, format!("build pass: {to} blocks read once in {} · {} blocks/s", took(p.took), per_s(to as u64, p.took)))?;
+            if let Some(sorted) = p.txs {
+                let t = std::time::Instant::now();
+                out.txs = self.write_txs_rows(c, sorted, note)?;
+                let line = format!("build txs: {} tx index rows written in {} · {} rows/s", out.txs, took(t.elapsed()), per_s(out.txs, t.elapsed()));
+                self.init_timed(c, &mut out, line)?;
+                self.mark_built(c, "txs")?;
+                done.insert("txs".into());
+            }
+            // Blocks with a spent coin the replay didn't have: checked the older way, now that
+            // the tx index is there.
+            let mut rules = p.rules;
+            if let Some(r) = rules.as_mut() {
+                for h in &p.deferred {
+                    let x = crate::rules::replay(self, params, *h, *h, 1, crate::rules::verify_all_scripts(), stop, &|_| {});
+                    crate::rules::add_part(r, x);
+                }
+                r.broken.sort();
+                stopped(stop)?;
+            }
+            match p.coins {
+                crate::initpass::Coins::Over(at) => {
+                    // The rest the older way: the rules from where the pass left them, the coin
+                    // set on disk.
+                    if let Some(r) = rules {
+                        if r.broken_count > 0 {
+                            return self.init_refused(params, &r, out, (tip.height, to, &target));
+                        }
+                        if r.done_to >= rules_from {
+                            self.set_state_text(c, INIT_RULES_TO, Some(&r.done_to.to_string()))?;
+                            rules_from = r.done_to + 1;
+                        }
+                        checked_before = r.checked;
+                        first_part = Some(r);
+                    }
+                    note(format!("build: the coin set passed its memory budget at block {at}; the rest the older way"));
+                }
+                crate::initpass::Coins::Join(e) => {
+                    // The rest by sorted runs (crate::initjoin): the coin set from the runs, the
+                    // rules from where the pass left them, each block's spent coins from the join.
+                    let mut rules_next = None;
+                    if let Some(r) = &rules {
+                        if r.broken_count > 0 {
+                            return self.init_refused(params, r, out, (tip.height, to, &target));
+                        }
+                        if r.done_to >= rules_from {
+                            self.set_state_text(c, INIT_RULES_TO, Some(&r.done_to.to_string()))?;
+                        }
+                        rules_next = Some(r.done_to.max(rules_from - 1) + 1).filter(|f| *f <= to);
+                    }
+                    let at = e.at;
+                    note(format!("build: the coin set passed its memory budget at block {at}; the rest by sorted runs"));
+                    let t = std::time::Instant::now();
+                    let (outputs, spends) = (e.outputs, e.spends);
+                    let j = e.join(rules_next, &tmp.join("join"), stop, &mut |s: String| note(format!("build: {s}")))?;
+                    let line = format!("build join: {outputs} coins and outputs, {spends} spends from block {at} on in sorted runs; {} spends joined to their coins in {} (no tx index lookups), {} coins", j.matched, took(t.elapsed()), j.coins_n);
+                    self.init_timed(c, &mut out, line)?;
+                    let missing = p.missing + j.missing;
+                    if let (Some(r), Some(f), Some(feed)) = (rules.as_mut(), rules_next, j.feed) {
+                        let t = std::time::Instant::now();
+                        let plan = crate::initpass::Plan {
+                            from: f,
+                            to,
+                            txs_from: None,
+                            rules_from: Some(f),
+                            coins: false,
+                            budget: 0,
+                            threads,
+                            all_scripts: crate::rules::verify_all_scripts(),
+                            join: None,
+                            feed: Some(std::sync::Mutex::new(feed)),
+                        };
+                        let p2 = self.init_pass(params, &plan, &tmp.join("txs"), stop, &mut |s: String| note(format!("build: {s}")))?;
+                        let mut r2 = p2.rules.unwrap_or_default();
+                        if p2.stopped {
+                            let done_to = p2.deferred.first().map(|h| h - 1).unwrap_or(r2.done_to).min(r2.done_to);
+                            if done_to >= f {
+                                self.set_state_text(c, INIT_RULES_TO, Some(&done_to.to_string()))?;
+                            }
+                            return Err(err("stopped"));
+                        }
+                        // Blocks with an input that found no coin: the older way.
+                        for h in &p2.deferred {
+                            let x = crate::rules::replay(self, params, *h, *h, 1, crate::rules::verify_all_scripts(), stop, &|_| {});
+                            crate::rules::add_part(&mut r2, x);
+                        }
+                        stopped(stop)?;
+                        let n = (r2.done_to + 1).saturating_sub(f) as u64;
+                        self.init_timed(c, &mut out, format!("build rules joined: {n} blocks checked (heights {f}..{}) with the joined coins in {} · {} blocks/s", r2.done_to, took(t.elapsed()), per_s(n, t.elapsed())))?;
+                        let done_to = r2.done_to;
+                        crate::rules::add_part(r, r2);
+                        r.done_to = done_to;
+                        r.broken.sort();
+                    }
+                    let coins = match j.coins {
+                        Some(rows) if missing == 0 => Ok(Derived::Disk(rows, j.coins_n)),
+                        _ => Err(never_made(missing.max(1))),
+                    };
+                    let d = p.took + t.elapsed();
+                    from_pass = Some((Some((coins, d)), rules.map(|r| (r, d))));
+                }
+                coins => {
+                    let coins = match coins {
+                        crate::initpass::Coins::Mem(rows) if p.missing == 0 => Some((Ok(Derived::Mem(rows)), p.took)),
+                        crate::initpass::Coins::Mem(_) => Some((Err(never_made(p.missing)), p.took)),
+                        _ => None,
+                    };
+                    from_pass = Some((coins, rules.map(|r| (r, p.took))));
+                }
+            }
+        }
         // 2. The tx index, one sorted pass.
         if !done.contains("txs") {
             let bs: Vec<u32> = path.iter().map(|h| self.header(c, h).map(|r| r.map(|r| r.b).unwrap_or(0))).collect::<Result<_>>()?;
@@ -763,14 +985,12 @@ impl ChainDb {
         stopped(stop)?;
         // 3. The coin set derived from the blocks (not written yet), while the rules are checked
         //    on every core.
-        let rules_on = (params.value_rules.is_some() || params.block_rules.is_some()) && !done.contains("rules");
-        let rules_from = self.state_text(c, INIT_RULES_TO)?.and_then(|s| s.parse::<u32>().ok()).map(|h| h + 1).unwrap_or(1).max(tip.height + 1);
         let halt = AtomicBool::new(false);
         let seen: std::sync::Mutex<Option<crate::rules::Report>> = std::sync::Mutex::new(None);
         let rules_text = |seen: &std::sync::Mutex<Option<crate::rules::Report>>| {
             seen.lock().unwrap().as_ref().map(|r| format!(" · rules checked to {} of {to}", r.done_to)).unwrap_or_default()
         };
-        let (coins, rules) = std::thread::scope(|sc| {
+        let (coins, rules) = if let Some(x) = from_pass { x } else { std::thread::scope(|sc| {
             let h = (rules_on && rules_from <= to).then(|| {
                 let (halt, seen) = (&halt, &seen);
                 sc.spawn(move || {
@@ -803,7 +1023,7 @@ impl ChainDb {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             (coins, h.map(|h| h.join().expect("rules check thread")))
-        });
+        }) };
         let mut first_err = None;
         if let Some((r, d)) = rules {
             let n = (r.done_to + 1).saturating_sub(rules_from) as u64;
@@ -816,7 +1036,13 @@ impl ChainDb {
                 self.set_state_text(c, INIT_RULES_TO, Some(&r.done_to.to_string()))?;
                 first_err = Some(err("stopped"));
             } else {
-                out.rules_checked = r.checked;
+                out.rules_checked = checked_before + r.checked;
+                let from = first_part.as_ref().map(|f| f.from).unwrap_or(r.from);
+                let mut all = first_part.take().unwrap_or_default();
+                crate::rules::add_part(&mut all, r.clone());
+                (all.from, all.to, all.done_to) = (from, to, r.done_to);
+                all.broken.sort();
+                out.rules = Some(all);
                 self.mark_built(c, "rules")?;
             }
         } else if params.value_rules.is_some() || params.block_rules.is_some() {
@@ -1022,6 +1248,10 @@ impl ChainDb {
         }
     }
 }
+
+/// What the one pass hands the build's rules and coins steps: the coin set derived (or why
+/// not) and the rules check's report, each with its time.
+type PassResults = (Option<(Result<Derived>, std::time::Duration)>, Option<(crate::rules::Report, std::time::Duration)>);
 
 /// A coin set derived and checked, not written yet: OUTPUTS rows in key order.
 enum Derived {

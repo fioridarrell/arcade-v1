@@ -352,11 +352,11 @@ cmds! {
     // Chains
     "chains.peers" Read "key" "A chain's P2P address book: nodes known, working in the last day, resting after failures; the working ones and the next to try.";
     "mesh.overview" Public "" "The arcade mesh at a glance: every arcade linked or heard lately, its operator, and per chain what it lends, the chain copies it can make (and why not), the index copies it offers, how far it walks ord, and whether its ledger fingerprint matches ours.";
-    "chains.list" Public "" "Every chain V1.0 knows, installed or not, with sizes reported by arcades; per chain: hidden (chains.hide), queued (position), queued_resume and installing (the chain being installed now), and confirms {by, needs}: how confirmations count there (by \"stake\": a staked chain, blocks whose stake this arcade checked; \"work\": checked proof of work) and how many the other side's swap lock needs.";
+    "chains.list" Public "" "Every chain V1.0 knows, installed or not, with sizes reported by arcades; per chain: hidden (chains.hide), queued (position), queued_resume and installing (the chain being installed now), init_install, init_why_not and init_auto (whether a new install on this arcade's drive would be an init one by default, why not, and the automatic choice with the drive's probe; see chains.add, chains.probe), and confirms {by, needs}: how confirmations count there (by \"stake\": a staked chain, blocks whose stake this arcade checked; \"work\": checked proof of work) and how many the other side's swap lock needs.";
     "chains.status" Public "key" "One chain's staged progress. `recovered_at_start` is `{from, to}` when this start wound the tip back (the last stop left without writing the coin caches, exit code 3), else null.";
     "chains.offers" Public "" "Chains other arcades offer over the mesh.";
     "chains.sizes" Admin "" "Measure this arcade's disk use per chain now.";
-    "chains.add" Admin "key, mode?, with?, drive?, init?, core_dir?" "Install a chain (mode full, shared or chain; with = indexes; drive from chains.drives, else this arcade's own; init: headers agreed by several sources first, then every block stored only, then built in bulk, docs/INITSYNC.md; not given: init where the chain allows it, false: a plain install, true: init or a refusal; the answer says init_install and init_why_not; core_dir: the folder of a Core of this chain already on this computer, checked now and read in place when the install starts, instead of init). One install at a time: while another chain is still being installed it waits in a queue (queued, position).";
+    "chains.add" Admin "key, mode?, with?, drive?, init?, core_dir?" "Install a chain (mode full, shared or chain; with = indexes; drive from chains.drives, else this arcade's own; init: headers agreed by several sources first, then every block stored only, then built in bulk, docs/INITSYNC.md; not given: picked for the drive and chain (init where the chain allows it, except plain on an HDD-class drive for a large chain whose coin set won't fit the coin memory; ARCADE_INIT_AUTO=0: init wherever allowed), false: a plain install, true: init or a refusal; the answer says init_install, init_why_not and init_auto {choice, rule, why, probe, drive_class, chain_bytes, coins_bytes, coins_budget, mem_total}; core_dir: the folder of a Core of this chain already on this computer, checked now and read in place when the install starts, instead of init). One install at a time: while another chain is still being installed it waits in a queue (queued, position).";
     "chains.queue" Public "" "Chains waiting in the queue, next first (position, key, name, mode, with; resume = a chain paused by chains.start_now that continues at its turn), the chain being installed now that they wait behind, the hidden chains, and plan_done (whether the startup chooser was answered).";
     "chains.unqueue" Admin "key" "Take a chain out of the install queue.";
     "chains.queue_first" Admin "key" "Move a queued chain to the front of the queue: it is next.";
@@ -366,10 +366,12 @@ cmds! {
     "chains.pause" Admin "key" "Pause a chain (by hand: the queue never resumes it).";
     "ui.link" Local "" "The link that opens the app's window in a browser (/ui/, with this start's key) and the SSH tunnel command for another computer (docs/WEBUI.md).";
     "chains.drives" Read "" "Drives a chain's file can go on: this arcade's own, and other mounted disks (free space, whether the arcade can write there).";
+    "chains.probe" Read "drive?, fresh?" "A quick look at a drive (from chains.drives; home = this arcade's own, the default) for the init-or-plain choice of a new install (docs/INITSYNC.md, \"The default\"): whether its disk spins (rotational; unknown on a virtual machine), random 4 KiB reads a second and MB/s in a row from a small test file written and removed there (under about 3 s), and the class it gives (hdd, ssd or unknown). Kept per drive until the arcade restarts; fresh: true measures again (at most once a minute).";
     "chains.move" Admin "key, drive" "Move an installed chain's file to another drive (drive from chains.drives; home = this arcade's own). Runs in the background; chains.status shows its progress.";
     "chains.resume" Admin "key" "Resume a chain (by hand: a resume entry for it leaves the queue).";
     "chains.index_add" Admin "key, index" "Add an index to a chain.";
     "chains.index_remove" Admin "key, index" "Remove an index from a chain.";
+    "chains.index_init" Admin "key, index" "Build an index of a chain in bulk from its stored blocks now (docs/INDEXINIT.md; index = ord, with its names, maps and tokens), however near the tip it is.";
     "chains.remove" Admin "key" "Remove a chain and its data.";
     "chains.copy_status" Public "key?" "Core-data copies (cb) linked arcades offer for installed chains, the fetch and import in progress, and whether a chain's coin set is trusted from a copy or verified.";
     "chains.copy_start" Admin "key, what?" "Bootstrap a chain from the best copy offered: what = coins (the coin set; missing blocks are fetched from the network and stored, default) or all (the copy's blocks too).";
@@ -609,6 +611,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("direction", "string", "in, out or both."),
     ("dismiss", "boolean", "Hide the keep prompt for good (sets nothing)."),
     ("drive", "string", "A drive from chains.drives (home = this arcade's own)."),
+    ("fresh", "boolean", "Measure again instead of answering with the result kept from earlier."),
     ("drop", "string", "A peer id prefix."),
     ("encoding", "string", "text or base64."),
     ("expect", "object", "The terms agreed: {give, take}."),

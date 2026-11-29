@@ -18,6 +18,7 @@
 use crate::db::{decode_tip, ChainDb, UNDO_DEPTH};
 use crate::ixfile::{self, Kind, Meta, Reader, Writer};
 use crate::addrbuild::{OFF, PENDING, TXS_PENDING};
+use crate::ixord::{self, NumHeights};
 use crate::ixset::{addr_epoch, generation_name, list, mark_checked, marker, marker_name, remove_with_mark};
 use crate::schema::*;
 use arcade_chain::hash::sha256;
@@ -285,7 +286,7 @@ fn checkpoint_path(dir: &Path, kind: Kind) -> PathBuf {
 }
 
 /// Unfinished files of a kind left by a pass that will not be carried on.
-fn clear_unfinished(dir: &Path, kind: Kind) {
+pub(crate) fn clear_unfinished(dir: &Path, kind: Kind) {
     let _ = std::fs::remove_file(checkpoint_path(dir, kind));
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -304,6 +305,10 @@ fn bytes_per_row(kind: Kind) -> u64 {
         Kind::Hist => 18,
         Kind::Spends => 6,
         Kind::Txs => 12,
+        // The ord kinds (§9): ids and numbers are a 32-byte txid and little else, records
+        // a hundred-odd bytes, lines two hashes.
+        Kind::OrdIds | Kind::OrdNums | Kind::OrdLines => 40,
+        Kind::OrdRecs => 120,
     }
 }
 
@@ -345,14 +350,78 @@ fn source(kind: Kind) -> (&'static str, usize) {
         Kind::Hist => (SCRIPT_HIST, 25), // script id | height
         Kind::Spends => (SPENDS, 12),    // the whole key
         Kind::Txs => (TXS, 8),           // the 8-byte txid prefix
+        Kind::OrdIds => (ixord::IDS, 36),
+        Kind::OrdNums => (ixord::NUM, 8),
+        Kind::OrdRecs => (ixord::INSC, 36),
+        Kind::OrdLines => (ixord::BLOCK, 4),
     }
 }
 
+/// What a pass knows beyond the main chain's heights: the layout's range (a record is filed as
+/// it was at the end of its range), and for N each number's height.
+struct Cx {
+    range: u32,
+    nums: Option<NumHeights>,
+}
+
+/// The last height of the range holding height `h`.
+pub fn range_end(range: u32, h: u32) -> u32 {
+    ((h as u64 / range as u64 + 1) * range as u64 - 1).min(u32::MAX as u64) as u32
+}
+
 /// One table row as a file row (None: not a settled main-chain row of `lo..=top`).
-fn convert_row(r: &ReadTxn, c: u16, kind: Kind, hs: &Heights, lo: u32, k: &[u8], v: &[u8]) -> Result<Option<Vec<u8>>> {
+#[allow(clippy::too_many_arguments)]
+fn convert_row(r: &ReadTxn, c: u16, kind: Kind, hs: &Heights, lo: u32, k: &[u8], v: &[u8], cx: &Cx) -> Result<Option<Vec<u8>>> {
     let top = hs.b_at.len() as u32 - 1;
     let short = |table| StoreError::Corrupt { table, why: "short row" };
+    let settled = |h: u32| h >= lo && h <= top;
     Ok(match kind {
+        Kind::OrdLines => {
+            if k.len() != 6 || v.len() != 68 {
+                return Err(short(ixord::BLOCK));
+            }
+            let h = be_u32(k, 2);
+            settled(h).then(|| ixfile::ord_line_row(h, v.try_into().unwrap()).to_vec())
+        }
+        Kind::OrdIds => {
+            if k.len() != 38 || v.len() != 8 {
+                return Err(short(ixord::IDS));
+            }
+            // The table has no height: the record's (the same key, so these reads run in
+            // the scan's order).
+            let rec = r.get(ixord::INSC, k)?.ok_or_else(|| other(format!("inscription {} has a number but no record here (Shared storage keeps some groups' records only): this ord index cannot be converted", hex::encode(&k[2..]))))?;
+            let h = ixord::rec_info(&rec).ok_or_else(|| ixord::bad_rec(k))?.height;
+            settled(h).then(|| ixfile::ord_id_row(k[2..38].try_into().unwrap(), h, be_u64(v, 0)).to_vec())
+        }
+        Kind::OrdNums => {
+            if k.len() != 10 || v.len() != 36 {
+                return Err(short(ixord::NUM));
+            }
+            let n = be_u64(k, 2);
+            match cx.nums.as_ref().ok_or_else(|| other("no number heights"))?.of(n)? {
+                Some(h) if settled(h) => Some(ixfile::ord_num_row(n, h, v.try_into().unwrap()).to_vec()),
+                _ => None,
+            }
+        }
+        Kind::OrdRecs => {
+            if k.len() != 38 {
+                return Err(short(ixord::INSC));
+            }
+            let info = ixord::rec_info(v).ok_or_else(|| ixord::bad_rec(k))?;
+            if !settled(info.height) {
+                return Ok(None);
+            }
+            if !info.complete {
+                return Err(other(format!("inscription {}'s record does not name all its pieces yet (an index copied from an old arcade, still being completed): convert it afterwards", hex::encode(&k[2..]))));
+            }
+            // As it was at the end of its range, so a range file and the era it is merged
+            // into hold the same record, whenever either was written.
+            let rec = ixord::rec_at(v, range_end(cx.range, info.height)).ok_or_else(|| ixord::bad_rec(k))?;
+            if rec.len() > ixfile::MAX_VALUE {
+                return Err(other(format!("inscription {}'s record is longer than an index file row may be", hex::encode(&k[2..]))));
+            }
+            Some(ixfile::ord_rec_row(k[2..38].try_into().unwrap(), info.height, &rec))
+        }
         Kind::Hist => {
             if k.len() != 39 || v.len() < 16 {
                 return Err(short(SCRIPT_HIST));
@@ -437,6 +506,20 @@ impl Out {
 /// and rows that reach the table only after it was read would be missing from the files
 /// for good (the readers no longer consult the table at those heights).
 fn not_ready<R: crate::db::Rd>(r: &R, c: u16, kind: Kind, upto: u32, epoch: Option<u32>) -> Result<Option<String>> {
+    if Kind::ORD.contains(&kind) {
+        // The ord index must have read every block up to the sealed height (its rows of those
+        // heights are all in its tables), and not been removed or replaced since the pass began.
+        let at = r.get(STATE, &k_state(c, &format!("ix:{}", ixord::INDEXER)))?.filter(|v| v.len() >= 4).map(|v| be_u32(&v, 0));
+        if at.is_none_or(|h| h < upto) {
+            return Ok(Some(format!("the ord index has not read up to height {upto} yet")));
+        }
+        if let Some(e) = epoch {
+            if e != ixord::ord_epoch(r, c)? {
+                return Ok(Some("the ord index was removed or replaced during the conversion".into()));
+            }
+        }
+        return Ok(None);
+    }
     let addr = kind != Kind::Txs;
     if r.get(STATE, &k_state(c, TXS_PENDING))?.is_some() || (addr && r.get(STATE, &k_state(c, PENDING))?.is_some()) {
         return Ok(Some("address rows or tx index rows are still being built".into()));
@@ -463,6 +546,16 @@ thread_local! {
     pub(crate) static FAIL_BEFORE_MARKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The counter a kind's pass watches: the ord index's for the ord kinds, the Addresses
+/// index's for the others.
+fn epoch_of<R: crate::db::Rd>(r: &R, c: u16, kind: Kind) -> Result<u32> {
+    if Kind::ORD.contains(&kind) {
+        ixord::ord_epoch(r, c)
+    } else {
+        addr_epoch(r, c)
+    }
+}
+
 /// What a pass did.
 enum Pass {
     /// Nothing new is settled, or the files now reach this height.
@@ -480,14 +573,14 @@ fn pass(db: &ChainDb, params: &ChainParams, kind: Kind, o: &Options, stop: &Atom
     let from = db.index_files_upto(c, kind)?;
     let next = from.map(|f| f + 1).unwrap_or(0);
     let ck_path = checkpoint_path(&dir, kind);
-    if crate::txruns::of(store.id(), c).is_some() {
+    if Kind::ADDR.contains(&kind) && crate::txruns::of(store.id(), c).is_some() {
         return Err(other("this chain's tx index is still being built; convert it afterwards"));
     }
 
     // Carry on an interrupted pass when it is still the same job on the same chain.
     let mut carried: Option<(Checkpoint, Vec<Writer>)> = None;
     if let Some(ck) = std::fs::read(&ck_path).ok().and_then(|v| Checkpoint::decode(&v)) {
-        let same = ck.from == from && ck.layout == o.layout && ck.level == o.level && ck.epoch == store.read(|r| addr_epoch(r, c))? && db.hash_at(c, ck.target)?.map(|h| h.0) == Some(ck.target_hash);
+        let same = ck.from == from && ck.layout == o.layout && ck.level == o.level && ck.epoch == store.read(|r| epoch_of(r, c, kind))? && db.hash_at(c, ck.target)?.map(|h| h.0) == Some(ck.target_hash);
         if same {
             let writers: Result<Vec<Writer>> = ck
                 .units
@@ -524,7 +617,7 @@ fn pass(db: &ChainDb, params: &ChainParams, kind: Kind, o: &Options, stop: &Atom
                 Some(t) if next <= t => t,
                 _ => return Ok(Pass::Done),
             };
-            (t, store.read(|r| addr_epoch(r, c))?)
+            (t, store.read(|r| epoch_of(r, c, kind))?)
         }
     };
     if let Some(why) = store.read(|r| not_ready(r, c, kind, target, Some(epoch)))? {
@@ -541,6 +634,7 @@ fn pass(db: &ChainDb, params: &ChainParams, kind: Kind, o: &Options, stop: &Atom
         }
     }
     let hs = Heights::load(db, c, target)?;
+    let cx = Cx { range: o.layout.range, nums: if kind == Kind::OrdNums { Some(NumHeights::load(db, c)?) } else { None } };
     let (mut out, mut scanned) = match carried {
         Some((ck, writers)) => {
             note(format!("index files {tag}: carrying on at {} table rows", ck.scanned));
@@ -578,7 +672,7 @@ fn pass(db: &ChainDb, params: &ChainParams, kind: Kind, o: &Options, stop: &Atom
                     out.group_key = gk.to_vec();
                 }
                 out.group_src = Some(k.clone());
-                if let Some(row) = convert_row(r, c, kind, &hs, next, k, v)? {
+                if let Some(row) = convert_row(r, c, kind, &hs, next, k, v, &cx)? {
                     out.group.push(row);
                 }
             }
@@ -730,7 +824,7 @@ impl ChainDb {
         // Files cut another way would not equal other arcades' (and could not be tiled with
         // the chain's own): only the tests use small layouts.
         let want = Layout::for_chain(params);
-        if o.layout != want && !cfg!(test) {
+        if o.layout != want && !cfg!(any(test, feature = "testing")) {
             return Err(other(format!("{} index files are cut by its own layout only ({}-height ranges, eras of {})", params.name, want.range, want.era_ranges)));
         }
         // Rows still in the address log or the tx index runs are in no table yet.
@@ -744,6 +838,15 @@ impl ChainDb {
         for kind in kinds {
             if let Pass::Stopped = pass(self, params, kind, o, stop, note)? {
                 return Ok(false);
+            }
+        }
+        // The ord family (§9): only on a chain whose address history is in files already (the
+        // same switch), and that has an ord index.
+        if self.index_files_upto(c, Kind::Hist)?.is_some() && self.indexed_to(c, ixord::INDEXER)?.is_some() {
+            for kind in Kind::ORD {
+                if let Pass::Stopped = pass(self, params, kind, o, stop, note)? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)

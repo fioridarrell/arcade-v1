@@ -79,6 +79,12 @@ struct Chain {
 
 impl Chain {
     fn new() -> Chain {
+        let ch = Chain::bare();
+        ordtypes::build(&ch.db, ch.p.chain_no, &|_| {}).unwrap();
+        ch
+    }
+    /// A chain whose type rows aren't built yet.
+    fn bare() -> Chain {
         let dir = tempfile::tempdir().unwrap();
         let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
         let g = block(Hash256::ZERO, vec![tx(None, 0, 0)], 1);
@@ -93,7 +99,6 @@ impl Chain {
         db.connect_blocks(p, &[g.clone()]).unwrap();
         let mut ch = Chain { db, p, tip: g.hash(), height: 0, nonce: 1, _dir: dir };
         ch.empty(1);
-        ordtypes::build(&ch.db, p.chain_no, &|_| {}).unwrap();
         ch
     }
     fn connect(&mut self, txs: Vec<Tx>) {
@@ -331,4 +336,332 @@ fn a_restart_mid_round_resumes() {
     assert_eq!((c.seq, c.more, c.restarted), (22, false, false), "went on from row 16: {c:?}");
     assert_eq!(c.read, 1, "only the root is new; the part isn't read twice: {c:?}");
     assert_eq!(ch.status(&dogs)["status"], "active", "{}", ch.status(&dogs));
+}
+
+type Tables = Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)>;
+
+/// Every row of the collection tables on the test chain.
+fn tables(ch: &Chain) -> Tables {
+    let c = ch.p.chain_no;
+    collreg::TABLES.iter().map(|t| (t.to_string(), ch.db.store(c).read(|r| r.scan_prefix(t, &c.to_be_bytes())).unwrap())).collect()
+}
+
+fn one_pass(ch: &Chain, tip: u32, batch: usize, rowwise: bool) -> collreg::Pass {
+    if rowwise { collreg::scan_batch_rowwise(&ch.db, ch.p, tip, batch) } else { collreg::scan_batch(&ch.db, ch.p, tip, batch) }.unwrap()
+}
+
+/// Passes until one leaves nothing more to read (at `tip`).
+fn catch_up(ch: &Chain, tip: u32, batch: usize, rowwise: bool) -> Vec<collreg::Pass> {
+    let mut v = Vec::new();
+    loop {
+        let p = one_pass(ch, tip, batch, rowwise);
+        let more = p.more;
+        v.push(p);
+        if !more {
+            return v;
+        }
+        assert!(v.len() < 100);
+    }
+}
+
+/// A catch-up of thousands of JSON rows with collections mixed in and the newest rows not yet
+/// deep enough: the sorted pages give exactly the tables (and, batch for batch, the passes) the
+/// row-by-row reading gave, and one big page gives the same tables.
+#[test]
+fn sorted_catch_up_reads_the_same_as_row_by_row() {
+    let mut ch = Chain::new();
+    let c = ch.p.chain_no;
+    mints(&mut ch, 1500);
+    let p1 = part(json!([[A, 1, [1]], [B, 2, [-1]]]));
+    let p1id = ch.inscribe(5, std::slice::from_ref(&p1)).remove(0);
+    mints(&mut ch, 700);
+    let dogs = ch.inscribe(5, &[root("Dogs", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+    let claimed = ch.inscribe(6, &[root("Copy", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+    let refused = ch.inscribe(5, &[root("Elsewhere", "doge", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+    let waiting = ch.inscribe(5, &[root("Later", "dgb", &[("ab".repeat(32), p1.clone())], None)]).remove(0);
+    mints(&mut ch, 800);
+    let p3 = part(json!([[C, 1, [0]]]));
+    let p3id = ch.inscribe(7, std::slice::from_ref(&p3)).remove(0);
+    let top = ch.inscribe(7, &[root("Top", "dgb", &[(p3id, p3)], None)]).remove(0);
+    mints(&mut ch, 300);
+    // First with the last root and mints above the confirmation depth, then at the tip.
+    let tips = [ch.height - 3, ch.height];
+
+    let mut old = Vec::new();
+    let mut old_t = Vec::new();
+    for tip in tips {
+        old.push(catch_up(&ch, tip, 700, true));
+        old_t.push(tables(&ch));
+    }
+    assert!(old[0].len() > 3 && !old[0].last().unwrap().more, "{:?}", old[0].last());
+    assert_eq!(old[1].last().unwrap().seq, old[1].last().unwrap().of);
+    for (id, s) in [(&dogs, "active"), (&claimed, "claimed"), (&refused, "refused"), (&waiting, "waiting"), (&top, "active")] {
+        assert_eq!(ch.status(id)["status"], s, "{id}: {}", ch.status(id));
+    }
+
+    collreg::wipe(&ch.db, c).unwrap();
+    for (i, tip) in tips.into_iter().enumerate() {
+        assert_eq!(catch_up(&ch, tip, 700, false), old[i], "the same passes, batch for batch");
+        assert_eq!(tables(&ch), old_t[i], "the same tables after stage {i}");
+    }
+
+    collreg::wipe(&ch.db, c).unwrap();
+    for (i, tip) in tips.into_iter().enumerate() {
+        let p = catch_up(&ch, tip, collreg::BATCH, false);
+        assert_eq!(p.len(), 1, "one page: {p:?}");
+        assert_eq!((p[0].seq, p[0].of, p[0].height), (old[i].last().unwrap().seq, old[i].last().unwrap().of, old[i].last().unwrap().height));
+        assert_eq!(tables(&ch), old_t[i], "one big page, the same tables after stage {i}");
+    }
+}
+
+/// Reorgs in the middle of a catch-up: one only past the reading position (read on), one that
+/// takes the last row read (read again). The sorted pages pass for pass as the row-by-row ones.
+#[test]
+fn a_reorg_during_catch_up_reads_the_same() {
+    fn run(rowwise: bool) -> (Vec<collreg::Pass>, Tables) {
+        let mut ch = Chain::new();
+        mints(&mut ch, 1200);
+        let p1 = part(json!([[A, 1, [1]], [B, 2, [-1]]]));
+        let p1id = ch.inscribe(5, std::slice::from_ref(&p1)).remove(0);
+        let dogs = ch.inscribe(5, &[root("Dogs", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+        mints(&mut ch, 1200);
+        let mut passes = vec![one_pass(&ch, ch.height, 1000, rowwise)];
+        assert_eq!((passes[0].seq, passes[0].more), (1000, true), "{:?}", passes[0]);
+        // Rows not read yet go: read on.
+        ch.undo(2);
+        let slipped = ch.inscribe(9, &[root("Slipped", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+        mints(&mut ch, 900);
+        passes.push(one_pass(&ch, ch.height, 1000, rowwise));
+        assert_eq!((passes[1].seq, passes[1].restarted), (2000, false), "{:?}", passes[1]);
+        // The last row read goes: read again, from the start.
+        ch.undo(2);
+        mints(&mut ch, 300);
+        passes.extend(catch_up(&ch, ch.height, 1000, rowwise));
+        assert!(passes[2].restarted, "{:?}", passes[2]);
+        passes.extend(catch_up(&ch, ch.height, 1000, rowwise));
+        let end = passes.last().unwrap();
+        assert_eq!((end.seq, end.of), (1200 + 2 + 1 + 300, 1200 + 2 + 1 + 300), "{end:?}");
+        assert_eq!(ch.status(&dogs)["status"], "active");
+        assert_eq!(ch.status(&slipped)["status"], "claimed");
+        (passes, tables(&ch))
+    }
+    let (old, old_t) = run(true);
+    let (new, new_t) = run(false);
+    assert_eq!(new, old);
+    assert_eq!(new_t, old_t);
+}
+
+// ---------------- the collection list (ordtypes C|0xFE) ----------------
+
+fn pass_json(ch: &Chain, tip: u32, batch: usize) -> collreg::Pass {
+    collreg::scan_batch_json(&ch.db, ch.p, tip, batch).unwrap()
+}
+
+/// Passes until one leaves nothing more to read, from the list (`list`) or every json row.
+fn catch_up_with(ch: &Chain, tip: u32, batch: usize, list: bool) -> Vec<collreg::Pass> {
+    let mut v = Vec::new();
+    loop {
+        let p = if list { collreg::scan_batch(&ch.db, ch.p, tip, batch).unwrap() } else { pass_json(ch, tip, batch) };
+        let more = p.more;
+        v.push(p);
+        if !more {
+            return v;
+        }
+        assert!(v.len() < 100);
+    }
+}
+
+fn list_prefix(c: u16) -> Vec<u8> {
+    arcade_store::KeyBuf::new().u16(c).u8(0xFE).done()
+}
+
+/// The list holds exactly the json rows of the collection type from its `from`, and nothing else.
+fn list_is_right(ch: &Chain) -> u64 {
+    let c = ch.p.chain_no;
+    let m = ordtypes::meta(&ch.db, c).unwrap();
+    let from = m.coll_from.expect("the list is kept");
+    let g = ordtypes::group_index("json").unwrap();
+    let mut want = Vec::new();
+    for s in from..m.next[g as usize] {
+        let n = ordtypes::row(&ch.db, c, g, s).unwrap();
+        let iid = collreg::iid_of_number(&ch.db, c, n).unwrap();
+        let rec: Value = serde_json::from_slice(&ch.db.ord_read(c, |o| o.insc(&iid)).unwrap().unwrap()).unwrap();
+        if ordtypes::is_coll(rec["ct"].as_str().unwrap()) {
+            want.push((s, n));
+        }
+    }
+    let have: Vec<(u64, u64)> = ch.db.store(c).read(|r| r.scan_prefix(ordtypes::TYPES, &list_prefix(c))).unwrap()
+        .into_iter().map(|(k, v)| (u64::from_be_bytes(k[3..11].try_into().unwrap()), u64::from_be_bytes(v[..8].try_into().unwrap()))).collect();
+    assert_eq!(have, want, "the collection list (from {from})");
+    want.len() as u64
+}
+
+/// Thousands of JSON mints with roots and parts mixed in: some before the build (in its rows and
+/// in its tail), some after (added with their blocks).
+fn mixed_chain() -> (Chain, Vec<String>) {
+    let mut ch = Chain::bare();
+    mints(&mut ch, 1500);
+    let p1 = part(json!([[A, 1, [1]], [B, 2, [-1]]]));
+    let p1id = ch.inscribe(5, std::slice::from_ref(&p1)).remove(0);
+    mints(&mut ch, 700);
+    let dogs = ch.inscribe(5, &[root("Dogs", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+    let claimed = ch.inscribe(6, &[root("Copy", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+    mints(&mut ch, 400);
+    let refused = ch.inscribe(5, &[root("Elsewhere", "doge", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+    // The newest 300 json rows and that root in the build's last write.
+    mints(&mut ch, 300);
+    assert!(ordtypes::build_tail(&ch.db, ch.p.chain_no, 301, &|_| {}).unwrap() > 0);
+    assert_eq!(ordtypes::meta(&ch.db, ch.p.chain_no).unwrap().coll_from, Some(0), "a build keeps the list from the start");
+    let waiting = ch.inscribe(5, &[root("Later", "dgb", &[("ab".repeat(32), p1.clone())], None)]).remove(0);
+    mints(&mut ch, 800);
+    let p3 = part(json!([[C, 1, [0]]]));
+    let p3id = ch.inscribe(7, std::slice::from_ref(&p3)).remove(0);
+    let top = ch.inscribe(7, &[root("Top", "dgb", &[(p3id, p3)], None)]).remove(0);
+    mints(&mut ch, 300);
+    mints(&mut ch, 200);
+    assert_eq!(list_is_right(&ch), 7);
+    (ch, vec![dogs, claimed, refused, waiting, top])
+}
+
+/// The list gives exactly the passes and tables reading every json row gives: page for page,
+/// with the newest rows not deep enough (the stop found by halving) and at the tip, and in one
+/// big page.
+#[test]
+fn the_collection_list_reads_the_same_as_the_json_rows() {
+    let (ch, ids) = mixed_chain();
+    let c = ch.p.chain_no;
+    // The last root's two blocks of mints after it above the confirmation depth, then only the
+    // last block of mints (the stop between json rows, found by halving), then at the tip.
+    let tips = [ch.height - 4, ch.height - 1, ch.height];
+    for batch in [700, 333, collreg::BATCH] {
+        let mut old = Vec::new();
+        let mut old_t = Vec::new();
+        for tip in tips {
+            old.push(catch_up_with(&ch, tip, batch, false));
+            old_t.push(tables(&ch));
+        }
+        if batch == 700 {
+            for (id, s) in ids.iter().zip(["active", "claimed", "refused", "waiting", "active"]) {
+                assert_eq!(ch.status(id)["status"], s, "{id}: {}", ch.status(id));
+            }
+            let ends: Vec<u64> = old.iter().map(|p| p.last().unwrap().seq).collect();
+            let top_seq = 1500 + 1 + 700 + 2 + 400 + 1 + 300 + 1 + 800 + 1 + 1;
+            assert_eq!(ends, vec![top_seq, top_seq + 300, top_seq + 500], "stops between json rows");
+        }
+        collreg::wipe(&ch.db, c).unwrap();
+        for (i, tip) in tips.into_iter().enumerate() {
+            assert_eq!(catch_up_with(&ch, tip, batch, true), old[i], "the same passes, page for page (batch {batch}, stage {i})");
+            assert_eq!(tables(&ch), old_t[i], "the same tables (batch {batch}, stage {i})");
+        }
+        collreg::wipe(&ch.db, c).unwrap();
+    }
+}
+
+/// Reorgs with the list: of blocks from before the build (their rows have no undo records:
+/// `trim` drops their list rows), past the reading position (read on), taking the last row
+/// read (read again), and taking a root read already. The same passes and tables as reading
+/// every json row.
+#[test]
+fn a_reorg_reads_the_same_from_the_list() {
+    fn run(list: bool) -> (Vec<collreg::Pass>, Tables) {
+        let mut ch = Chain::bare();
+        let c = ch.p.chain_no;
+        let one = |ch: &Chain| if list { collreg::scan_batch(&ch.db, ch.p, ch.height, 1000).unwrap() } else { pass_json(ch, ch.height, 1000) };
+        mints(&mut ch, 1200);
+        let p1 = part(json!([[A, 1, [1]], [B, 2, [-1]]]));
+        let p1id = ch.inscribe(5, std::slice::from_ref(&p1)).remove(0);
+        let dogs = ch.inscribe(5, &[root("Dogs", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+        mints(&mut ch, 1200);
+        ordtypes::build_tail(&ch.db, c, 100, &|_| {}).unwrap();
+        let mut passes = vec![one(&ch)];
+        assert_eq!((passes[0].seq, passes[0].more), (1000, true), "{:?}", passes[0]);
+        // Blocks from before the build, not read yet, go: read on.
+        ch.undo(2);
+        let slipped = ch.inscribe(9, &[root("Slipped", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+        mints(&mut ch, 900);
+        list_is_right(&ch);
+        passes.push(one(&ch));
+        assert_eq!((passes[1].seq, passes[1].restarted), (2000, false), "{:?}", passes[1]);
+        // The last row read goes (blocks after the build): read again, from the start.
+        ch.undo(2);
+        mints(&mut ch, 300);
+        list_is_right(&ch);
+        let at = passes.len();
+        passes.extend(catch_up_with(&ch, ch.height, 1000, list));
+        assert!(passes[at].restarted, "{:?}", passes[at]);
+        passes.extend(catch_up_with(&ch, ch.height, 1000, list));
+        let end = passes.last().unwrap();
+        assert_eq!((end.seq, end.of), (1200 + 2 + 1 + 300, 1200 + 2 + 1 + 300), "{end:?}");
+        assert_eq!(ch.status(&dogs)["status"], "active");
+        assert_eq!(ch.status(&slipped)["status"], "claimed");
+        // Back into the build's own blocks, taking a root read already: read again.
+        ch.undo(6);
+        let again = ch.inscribe(5, &[root("Dogs again", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+        mints(&mut ch, 50);
+        assert_eq!(list_is_right(&ch), 2, "the part and the new root");
+        let at = passes.len();
+        passes.extend(catch_up_with(&ch, ch.height, 1000, list));
+        assert!(passes[at].restarted, "{:?}", passes[at]);
+        passes.extend(catch_up_with(&ch, ch.height, 1000, list));
+        assert!(ch.status(&dogs).is_null() && ch.status(&slipped).is_null());
+        assert_eq!(ch.status(&again)["status"], "active", "{}", ch.status(&again));
+        (passes, tables(&ch))
+    }
+    let (old, old_t) = run(false);
+    let (new, new_t) = run(true);
+    assert_eq!(new, old);
+    assert_eq!(new_t, old_t);
+}
+
+/// Types built by a version without the list (counters without `from`, and list rows a
+/// downgrade left): collections reads the json rows; the next block keeps the list from the
+/// json count then (the old rows dropped), and the reading goes over to it there. The same
+/// passes and tables as reading every json row.
+#[test]
+fn types_built_before_the_list_read_the_same() {
+    fn run(list: bool) -> (Vec<collreg::Pass>, Tables) {
+        let mut ch = Chain::bare();
+        let c = ch.p.chain_no;
+        let one = |ch: &Chain, batch: usize| if list { collreg::scan_batch(&ch.db, ch.p, ch.height, batch).unwrap() } else { pass_json(ch, ch.height, batch) };
+        mints(&mut ch, 1500);
+        let p1 = part(json!([[A, 1, [1]], [B, 2, [-1]]]));
+        let p1id = ch.inscribe(5, std::slice::from_ref(&p1)).remove(0);
+        let dogs = ch.inscribe(5, &[root("Dogs", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+        mints(&mut ch, 1500);
+        ordtypes::build_tail(&ch.db, c, 0, &|_| {}).unwrap();
+        let mk = arcade_store::KeyBuf::new().u16(c).u8(0xFF).done();
+        let v = ch.db.store(c).read(|r| r.get(ordtypes::TYPES, &mk)).unwrap().unwrap();
+        ch.db.store(c).write(|w| w.put(ordtypes::TYPES, &mk, &v[..80])).unwrap();
+        assert_eq!(ordtypes::meta(&ch.db, c).unwrap().coll_from, None);
+        assert!(ordtypes::coll_page(&ch.db, c, 0, 10).unwrap().is_none(), "no list: the json rows");
+        let mut passes = vec![one(&ch, 1000), one(&ch, 1000)];
+        assert_eq!((passes[1].seq, passes[1].read), (2000, 2), "{:?}", passes[1]);
+        // The first block after the upgrade.
+        let copy = ch.inscribe(6, &[root("Copy", "dgb", &[(p1id.clone(), p1.clone())], None)]).remove(0);
+        assert_eq!(ordtypes::meta(&ch.db, c).unwrap().coll_from, Some(1500 + 2 + 1500), "kept from the json count before that block");
+        assert_eq!(list_is_right(&ch), 1, "only the new root; the old rows went");
+        mints(&mut ch, 1000);
+        let p3 = part(json!([[C, 1, [0]]]));
+        let p3id = ch.inscribe(7, std::slice::from_ref(&p3)).remove(0);
+        let top = ch.inscribe(7, &[root("Top", "dgb", &[(p3id, p3)], None)]).remove(0);
+        mints(&mut ch, 400);
+        assert_eq!(list_is_right(&ch), 3);
+        passes.extend(catch_up_with(&ch, ch.height, 300, list));
+        let end = passes.last().unwrap();
+        assert_eq!(end.seq, end.of, "{end:?}");
+        for (id, s) in [(&dogs, "active"), (&copy, "claimed"), (&top, "active")] {
+            assert_eq!(ch.status(id)["status"], s, "{id}: {}", ch.status(id));
+        }
+        (passes, tables(&ch))
+    }
+    let (old, old_t) = run(false);
+    let (new, new_t) = run(true);
+    assert_eq!(new, old);
+    assert_eq!(new_t, old_t);
+}
+
+#[test]
+fn the_collection_type_is_in_the_json_group() {
+    assert_eq!(ordtypes::GROUP_NAMES[ordtypes::group_of(collreg::CONTENT_TYPE) as usize], "json");
+    assert!(ordtypes::is_coll("Application/Vnd.Arcade.Collection+JSON; charset=utf-8") && !ordtypes::is_coll("application/json"));
 }

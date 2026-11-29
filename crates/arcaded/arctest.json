@@ -29,5 +29,5 @@
  "segment_bytes": 16777216,
  "time": "vdf",
  "_checkpoints": "Release checkpoints (§15 step 18): each release adds the newest settled block of this chain.",
- "checkpoints": [[6600, "b3e019ec172db90337f8aafc417f0412fcb564a631ca400111a2c845d495c633"]]
+ "checkpoints": [[6600, "b3e019ec172db90337f8aafc417f0412fcb564a631ca400111a2c845d495c633"], [7700, "7cdd8cf5d8595ec2bffd82d8e66c85e7169e1c645a82ae2eab7b580de113459d"]]
 }

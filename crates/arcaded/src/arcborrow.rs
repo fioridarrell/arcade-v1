@@ -218,6 +218,11 @@ pub fn sync(node: &Node, p: &ChainParams, their: u64, call: Call) -> Result<(u64
     Ok((light.tip().height, round.more || light.tip().height < their))
 }
 
+/// The height the borrowed headers have reached (None until they are read from the store).
+pub fn header_height() -> Option<u64> {
+    LIGHT.lock().unwrap().as_ref().map(|l| l.tip().height)
+}
+
 /// The id of the block at `height` on the branch this arcade follows.
 pub fn id_at(node: &Node, p: &ChainParams, height: u64) -> Option<Hash256> {
     if let Some(entry) = LIGHT.lock().unwrap().as_ref().and_then(|l| l.at(height)) {

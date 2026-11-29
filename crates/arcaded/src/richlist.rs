@@ -99,7 +99,14 @@ fn ranked<'a>(rows: impl Iterator<Item = (Option<String>, &'a arcade_chaindb::Ri
 }
 
 fn refresh_of(p: &ChainParams) -> Duration {
-    if crate::arcsvc::defined().is_some_and(|a| a.key == p.key) { REFRESH_ARCADE } else { REFRESH }
+    if crate::arcsvc::defined().is_some_and(|a| a.key == p.key) { REFRESH_ARCADE } else { refresh_coin() }
+}
+
+/// ARCADE_RICHLIST_REFRESH_MIN: minutes between a coin chain's lists (default 60). Making one reads every
+/// address row of the chain: on a spinning disk shared with other chains, a big chain's list every hour
+/// keeps the disk busy (node 2, Bitcoin: ~60 random reads/s around the clock).
+fn refresh_coin() -> Duration {
+    std::env::var("ARCADE_RICHLIST_REFRESH_MIN").ok().and_then(|v| v.parse::<u64>().ok()).filter(|m| *m > 0).map(|m| Duration::from_secs(m * 60)).unwrap_or(REFRESH)
 }
 
 /// The next chain to make: one asked for first, else the one whose list is oldest past its refresh.
@@ -109,6 +116,11 @@ fn next(node: &Node) -> Option<&'static ChainParams> {
         .filter(|p| makes(node, p))
         .filter_map(|p| {
             let made = s.made.get(p.key).copied();
+            // A paused chain doesn't change: its kept list (from before the pause, or the stored one) stays
+            // right, so it is not read again until the chain runs. Asked-for lists are still made.
+            if crate::chains::is_paused(node, p) && !s.wanted.contains(p.key) && (made.is_some() || s.lists.contains_key(p.key) || stored(node, p)) {
+                return None;
+            }
             (made.is_none_or(|t| t.elapsed() >= refresh_of(p))).then_some((made, p))
         })
         .collect();
@@ -147,6 +159,11 @@ pub fn start(node: Arc<Node>) {
 }
 
 /// The kept list of `p` (this run's, else the store's).
+/// Whether a list of `p` is kept in the store (made before a restart).
+fn stored(node: &Node, p: &ChainParams) -> bool {
+    node.app.store.read(|r| r.get(arcade_app::META, &store_key(p))).ok().flatten().is_some()
+}
+
 fn kept_list(node: &Node, p: &'static ChainParams) -> Option<Value> {
     if let Some(v) = st().lock().unwrap().lists.get(p.key) {
         return Some(v.clone());

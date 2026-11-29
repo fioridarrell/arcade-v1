@@ -113,6 +113,47 @@ pub struct Syncer<'a> {
 pub const UNVERIFIED_REORG_DEPTH: u32 = 100;
 
 /// Blocks behind the best header from which address rows are logged and built later.
+/// ARCADE_BLOCK_BATCH: at most this many blocks per batch (fetched, checked and warmed together); unset = the caller's.
+pub fn block_batch() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ARCADE_BLOCK_BATCH").ok().and_then(|v| v.parse().ok()).filter(|n: &usize| *n > 0))
+}
+
+/// Threads that warm a batch's pages before it is written (ARCADE_WARM_THREADS, 1-64; default 8).
+/// More threads keep more reads waiting at once: what a spinning disk needs to go faster.
+pub fn warm_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ARCADE_WARM_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 64))
+}
+
+/// Warm `blocks` ((height, block)) from warm_threads() threads. Each block is cut into pieces of
+/// about 1/threads of its transactions, and the threads take pieces from one queue in order.
+pub(crate) fn warm_blocks(db: &ChainDb, params: &ChainParams, blocks: &[(u32, &Block)], addresses: bool) {
+    let threads = warm_threads();
+    let mut pieces: Vec<(u32, &[arcade_chain::Tx])> = Vec::new();
+    for (h, b) in blocks {
+        let per = b.txs.len().div_ceil(threads).max(16);
+        pieces.extend(b.txs.chunks(per).map(|part| (*h, part)));
+    }
+    if threads == 1 || pieces.len() < 2 {
+        for (h, part) in pieces {
+            db.warm_txs(params, part, h, addresses);
+        }
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(pieces.len()) {
+            let (next, pieces) = (&next, &pieces);
+            sc.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((h, part)) = pieces.get(i) else { break };
+                db.warm_txs(params, part, *h, addresses);
+            });
+        }
+    });
+}
+
 pub const DEFER_BEHIND: u32 = 20_000;
 // Deferred blocks keep no undo record: they must lie beyond the reorg window.
 const _: () = assert!(crate::db::UNDO_DEPTH < DEFER_BEHIND);
@@ -396,7 +437,6 @@ impl<'a> Syncer<'a> {
                     true => SyncError::InvalidBlock { hash: b.hash(), why: e.to_string() },
                     false => SyncError::BadBlock { hash: b.hash(), why: e.to_string() },
                 })?;
-                db.warm(params, &b, first_height + i as u32, addresses_live);
                 Ok(b)
             };
             let threads = crate::cpushare::threads(crate::cpushare::all_cores().min(8));
@@ -410,6 +450,10 @@ impl<'a> Syncer<'a> {
                     hs.into_iter().flat_map(|h| h.join().expect("block check thread")).collect()
                 })
             };
+            // Touch the pages the write will need, read-only, from warm_threads() threads, in
+            // pieces of a block each (so one block at the tip is spread over them too).
+            let ok: Vec<(u32, &Block)> = parsed.iter().enumerate().filter_map(|(i, b)| b.as_ref().ok().map(|b| (first_height + i as u32, b))).collect();
+            warm_blocks(db, params, &ok, addresses_live);
             let mut by_hash = HashMap::with_capacity(parsed.len());
             let mut first_err = None;
             for b in parsed {
@@ -424,6 +468,9 @@ impl<'a> Syncer<'a> {
             }
             (by_hash, first_err)
         };
+        // ARCADE_BLOCK_BATCH caps the blocks fetched, checked and warmed as one batch: on a disk much bigger than memory
+        // (a spinning disk), a big batch's warmed pages are pushed out before its write needs them, so keep it small there.
+        let batch = block_batch().map_or(batch, |b| b.min(batch.max(1)));
         let chunks: Vec<&[Hash256]> = path.chunks(batch.max(1)).collect();
         std::thread::scope(|sc| -> Result<()> {
             let mut next: Option<(std::thread::ScopedJoinHandle<'_, (HashMap<Hash256, Block>, Option<SyncError>)>, std::time::Duration, std::time::Instant)> = None;

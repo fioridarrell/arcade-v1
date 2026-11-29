@@ -11,7 +11,9 @@
 //!   ixfiles check   <shared chain.mdbx> <chain key> [every]   the files against the tables:
 //!                                                     every n-th address's history, tx and
 //!                                                     spend (default 50), mapped to heights
-//!                                                     on their own (HEIGHT), not by ixconv
+//!                                                     on their own (HEIGHT), not by ixconv;
+//!                                                     every n-th row of the ord kinds (I, N,
+//!                                                     R, L), and every kind's row count
 //!   ixfiles verify  <file.ixf>...                     read files whole and check them (and
 //!                                                     mark them checked: <file>.ok)
 //!   ixfiles bench   <H|S|T> <out dir> <run file>...   address run files -> one index file (sizes)
@@ -262,6 +264,58 @@ fn check(db: &ChainDb, p: &'static arcade_chain::params::ChainParams, every: usi
                 println!("P differs for {ch}/{}/{}", be32(k, 6), be32(k, 10));
             }
         });
+    }
+    // The ord family (docs/INDEXFILES.md §9): each file row is its table's row (a record as it
+    // was at the end of its range), and the files hold every settled row, no more.
+    use arcade_chaindb::ixord;
+    let mut ord_seen: Vec<(char, u64, u64)> = Vec::new();
+    let height_of = |iid: &[u8]| -> Option<u32> {
+        let rec = store.read(|r| r.get(ixord::INSC, &[&pre[..], iid].concat())).unwrap()?;
+        Some(ixord::rec_info(&rec).expect("a record this build reads").height)
+    };
+    for kind in Kind::ORD {
+        let Some((upto, set)) = load(kind) else { continue };
+        let table = match kind {
+            Kind::OrdIds => ixord::IDS,
+            Kind::OrdNums => ixord::NUM,
+            Kind::OrdRecs => ixord::INSC,
+            _ => ixord::BLOCK,
+        };
+        let (mut n, mut asked, mut settled) = (0usize, 0u64, 0u64);
+        scan(table, &mut |k, v| {
+            let h = match kind {
+                Kind::OrdLines => Some(be32(k, 2)),
+                Kind::OrdIds => height_of(&k[2..]),
+                Kind::OrdNums => height_of(v),
+                _ => ixord::rec_info(v).map(|i| i.height),
+            };
+            let Some(h) = h.filter(|h| *h <= upto) else { return };
+            settled += 1;
+            n += 1;
+            if !n.is_multiple_of(every) {
+                return;
+            }
+            asked += 1;
+            let (got, want): (Option<Vec<u8>>, Vec<u8>) = match kind {
+                Kind::OrdLines => (set.ord_line(h).unwrap(), v.to_vec()),
+                Kind::OrdIds => (set.ord_id(&k[2..]).unwrap(), v.to_vec()),
+                Kind::OrdNums => (set.ord_num(be64(k, 2)).unwrap(), v.to_vec()),
+                _ => (set.ord_record(&k[2..]).unwrap(), ixord::rec_at(v, arcade_chaindb::ixconv::range_end(layout.range, h)).unwrap().into_owned()),
+            };
+            if got.as_ref() != Some(&want) {
+                bad += 1;
+                println!("{} differs for {}: table {}, files {:?}", kind.tag() as char, hex::encode(&k[2..]), String::from_utf8_lossy(&want), got.map(|g| String::from_utf8_lossy(&g).into_owned()));
+            }
+        });
+        let rows: u64 = set.files.iter().map(|f| f.rows).sum();
+        if rows != settled {
+            bad += 1;
+            println!("{}: the files hold {rows} rows, the table {settled} settled ones", kind.tag() as char);
+        }
+        ord_seen.push((kind.tag() as char, asked, settled));
+    }
+    for (t, asked, rows) in &ord_seen {
+        println!("checked {t}: {asked} of {rows} settled rows");
     }
     println!("checked: {} addresses, {} txs, {} spends; {bad} differ", seen[0], seen[1], seen[2]);
     if bad > 0 {

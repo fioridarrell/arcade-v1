@@ -38,6 +38,9 @@ pub const END_MAGIC: &[u8; 8] = b"ARCIXEND";
 /// a membership filter of its lookup keys.
 /// Version 3: the header (80 bytes) also pins the chain's layout (range length, ranges per
 /// era) and the rules version, so files cut or filled differently never share an id.
+/// The ord family's kinds (I, N, R, L; docs/INDEXFILES.md §9) were added in version 3: the
+/// address kinds' bytes did not change, and a build without them refuses their files as of
+/// an unknown kind.
 pub const FMT: u16 = 3;
 pub const HEADER_LEN: usize = 80;
 /// What the rows mean, beyond their byte layout: which outputs and inputs count as an
@@ -48,6 +51,13 @@ const TRAILER_LEN: usize = 8 + 4 + 8 + 32 + 32 + 8;
 /// The largest footer a reader accepts (all of Bitcoin's history in one era file would be
 /// well under it).
 const MAX_FOOTER: u64 = 256 << 20;
+/// The largest value of one row of a kind with values of their own size (R: an inscription
+/// record). A record is a few hundred bytes; one naming thousands of piece transactions is
+/// tens of kilobytes.
+pub const MAX_VALUE: usize = 4 << 20;
+/// The most value bytes one block of such a kind holds (a writer refuses more), so no block
+/// makes a reader allocate more than about this much.
+pub const MAX_BLOCK_VALUES: usize = 16 << 20;
 /// The zstd level of sealed files: they are written once and read for years.
 pub const LEVEL: i32 = 19;
 /// File name ending.
@@ -64,26 +74,54 @@ pub enum Kind {
     /// Tx index: first 8 bytes of the txid | height | position (the whole row is the key:
     /// two transactions may share a prefix; a lookup confirms the full txid on the block).
     Txs,
+    /// Inscription ids (`ord.v1.ids`): iid (txid 32 | n u32) | birth height | number u64 (a
+    /// cursed one's as its two's complement, as the table has it).
+    OrdIds,
+    /// Inscription numbers (`ord.v1.num`): number u64 | birth height | iid (36).
+    OrdNums,
+    /// Inscription records (`ord.v1.insc`): iid (36) | birth height | length u32 | the record
+    /// (its JSON) as it was at the file's last height. Rows of their own size.
+    OrdRecs,
+    /// The ord index's block lines (`ord.v1.block`): height | line sha256 | moves sha256 |
+    /// genesis pieces u32.
+    OrdLines,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Hist, Kind::Spends, Kind::Txs];
+    pub const ALL: [Kind; 7] = [Kind::Hist, Kind::Spends, Kind::Txs, Kind::OrdIds, Kind::OrdNums, Kind::OrdRecs, Kind::OrdLines];
+    /// The address and tx index kinds (docs/INDEXFILES.md §2).
+    pub const ADDR: [Kind; 3] = [Kind::Hist, Kind::Spends, Kind::Txs];
+    /// The ord family's kinds (§9), in the order a conversion writes them.
+    pub const ORD: [Kind; 4] = [Kind::OrdLines, Kind::OrdIds, Kind::OrdNums, Kind::OrdRecs];
 
     pub fn tag(self) -> u8 {
         match self {
             Kind::Hist => b'H',
             Kind::Spends => b'P',
             Kind::Txs => b'T',
+            Kind::OrdIds => b'I',
+            Kind::OrdNums => b'N',
+            Kind::OrdRecs => b'R',
+            Kind::OrdLines => b'L',
         }
+    }
+    /// Whether rows are of their own size: a fixed head ([`row_len`](Self::row_len), ending in
+    /// the value's length u32), then the value.
+    pub fn var(self) -> bool {
+        self == Kind::OrdRecs
     }
     pub fn from_tag(t: u8) -> Option<Kind> {
         Kind::ALL.into_iter().find(|k| k.tag() == t)
     }
+    /// A row's size; for a kind of rows of their own size, the size of the head.
     pub fn row_len(self) -> usize {
         match self {
             Kind::Hist => 45,
             Kind::Spends => 24,
             Kind::Txs => 16,
+            Kind::OrdIds | Kind::OrdNums => 48,
+            Kind::OrdRecs => 44,
+            Kind::OrdLines => 72,
         }
     }
     pub fn key_len(self) -> usize {
@@ -91,6 +129,9 @@ impl Kind {
             Kind::Hist => 29,
             Kind::Spends => 12,
             Kind::Txs => 16,
+            Kind::OrdIds | Kind::OrdRecs => 36,
+            Kind::OrdNums => 8,
+            Kind::OrdLines => 4,
         }
     }
     /// Rows per block: fixed per kind (not a size target), so every arcade cuts alike.
@@ -105,37 +146,55 @@ impl Kind {
         match self {
             Kind::Hist => 8192,
             Kind::Spends => 16384,
-            Kind::Txs => 4096,
+            Kind::Txs | Kind::OrdIds | Kind::OrdNums => 4096,
+            Kind::OrdRecs | Kind::OrdLines => 1024,
         }
     }
-    /// The height a row is filed under (what must lie inside its file's span).
+    /// The height a row is filed under (what must lie inside its file's span): for the ord
+    /// kinds the height the inscription was born at (its record's `h`).
     pub fn height_of(self, row: &[u8]) -> u32 {
         match self {
             Kind::Hist => be_u32(row, 21),
             Kind::Spends => be_u32(row, 12),
-            Kind::Txs => be_u32(row, 8),
+            Kind::Txs | Kind::OrdNums => be_u32(row, 8),
+            Kind::OrdIds | Kind::OrdRecs => be_u32(row, 36),
+            Kind::OrdLines => be_u32(row, 0),
         }
     }
     fn columns(self) -> usize {
         match self {
             Kind::Hist | Kind::Spends => 6,
             Kind::Txs => 16,
+            Kind::OrdIds => 22,
+            Kind::OrdNums => 4,
+            Kind::OrdRecs => 17,
+            Kind::OrdLines => 5,
         }
     }
+    /// The most raw bytes one column of a block of `n` rows can hold: 32 a row (a fixed
+    /// column never needs more), and for a kind of rows of their own size the block's values
+    /// on top.
+    fn max_col_raw(self, n: usize) -> usize {
+        n * 32 + if self.var() { MAX_BLOCK_VALUES } else { 0 }
+    }
     /// The most bytes a stored block of this kind can take: per column its two lengths and
-    /// a zstd frame of at most 32 bytes a row (zstd's worst-case bound, rounded up). A file
-    /// whose block is longer is refused before anything is allocated for it.
+    /// a zstd frame of at most 32 bytes a row (zstd's worst-case bound, rounded up), and the
+    /// values of a kind that has them. A file whose block is longer is refused before
+    /// anything is allocated for it.
     pub fn max_block_bytes(self) -> u64 {
         let raw = (self.block_rows() * 32) as u64;
-        self.filter_len() as u64 + self.columns() as u64 * (8 + raw + raw / 128 + 4096)
+        let vals = if self.var() { MAX_BLOCK_VALUES as u64 } else { 0 };
+        self.filter_len() as u64 + self.columns() as u64 * (8 + raw + raw / 128 + 4096) + vals + vals / 128
     }
     /// The bytes of a key a lookup gives whole, which a block's filter holds: a script id,
-    /// a txid prefix, a coin (height | position | vout).
+    /// a txid prefix, a coin (height | position | vout), an inscription id or number, a height.
     pub fn filter_key_len(self) -> usize {
         match self {
             Kind::Hist => 21,
             Kind::Spends => 12,
-            Kind::Txs => 8,
+            Kind::Txs | Kind::OrdNums => 8,
+            Kind::OrdIds | Kind::OrdRecs => 36,
+            Kind::OrdLines => 4,
         }
     }
     /// A block's filter: 10 bits a row (about 1% false positives), the same size for every
@@ -170,7 +229,7 @@ fn filter_bits(key: &[u8], bits: u64) -> impl Iterator<Item = u64> {
 fn make_filter(kind: Kind, rows: &[u8], len: usize) -> Vec<u8> {
     let mut f = vec![0u8; len];
     let bits = f.len() as u64 * 8;
-    for r in rows.chunks_exact(kind.row_len()) {
+    for r in RowIter::new(kind, rows) {
         for b in filter_bits(&r[..kind.filter_key_len()], bits) {
             f[(b / 8) as usize] |= 1 << (b % 8);
         }
@@ -231,6 +290,95 @@ pub fn tx_row(prefix: &[u8; 8], height: u32, pos: u32) -> [u8; 16] {
     r[8..12].copy_from_slice(&height.to_be_bytes());
     r[12..16].copy_from_slice(&pos.to_be_bytes());
     r
+}
+
+/// An inscription id row (I).
+pub fn ord_id_row(iid: &[u8; 36], height: u32, number: u64) -> [u8; 48] {
+    let mut r = [0u8; 48];
+    r[..36].copy_from_slice(iid);
+    r[36..40].copy_from_slice(&height.to_be_bytes());
+    r[40..].copy_from_slice(&number.to_be_bytes());
+    r
+}
+
+/// An inscription number row (N).
+pub fn ord_num_row(number: u64, height: u32, iid: &[u8; 36]) -> [u8; 48] {
+    let mut r = [0u8; 48];
+    r[..8].copy_from_slice(&number.to_be_bytes());
+    r[8..12].copy_from_slice(&height.to_be_bytes());
+    r[12..].copy_from_slice(iid);
+    r
+}
+
+/// An inscription record row (R): the head, then the record.
+pub fn ord_rec_row(iid: &[u8; 36], height: u32, record: &[u8]) -> Vec<u8> {
+    let mut r = Vec::with_capacity(44 + record.len());
+    r.extend_from_slice(iid);
+    r.extend_from_slice(&height.to_be_bytes());
+    r.extend_from_slice(&(record.len() as u32).to_be_bytes());
+    r.extend_from_slice(record);
+    r
+}
+
+/// An ord block line row (L): height, then the table's 68-byte value.
+pub fn ord_line_row(height: u32, value: &[u8; 68]) -> [u8; 72] {
+    let mut r = [0u8; 72];
+    r[..4].copy_from_slice(&height.to_be_bytes());
+    r[4..].copy_from_slice(value);
+    r
+}
+
+/// The size of the row at the front of `b` (None: no whole row there).
+pub fn row_size(kind: Kind, b: &[u8]) -> Option<usize> {
+    let h = kind.row_len();
+    if b.len() < h {
+        return None;
+    }
+    let n = if kind.var() {
+        let v = be_u32(b, h - 4) as usize;
+        if v > MAX_VALUE {
+            return None;
+        }
+        h + v
+    } else {
+        h
+    };
+    (b.len() >= n).then_some(n)
+}
+
+/// Canonical rows one after another, in order (a kind of fixed rows: chunks of its size).
+/// Stops at the first bytes that are no whole row; [`split_rows`] tells whether all were.
+pub struct RowIter<'a> {
+    kind: Kind,
+    b: &'a [u8],
+}
+
+impl<'a> RowIter<'a> {
+    pub fn new(kind: Kind, b: &'a [u8]) -> RowIter<'a> {
+        RowIter { kind, b }
+    }
+}
+
+impl<'a> Iterator for RowIter<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let n = row_size(self.kind, self.b)?;
+        let (row, rest) = self.b.split_at(n);
+        self.b = rest;
+        Some(row)
+    }
+}
+
+/// The rows of canonical bytes, when they are whole rows and nothing else.
+pub fn split_rows(kind: Kind, b: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out = Vec::with_capacity(b.len() / kind.row_len().max(1));
+    let mut at = 0usize;
+    while at < b.len() {
+        let n = row_size(kind, &b[at..])?;
+        out.push(&b[at..at + n]);
+        at += n;
+    }
+    Some(out)
 }
 
 /// What a file is: fixed when it is created, written in its header.
@@ -469,7 +617,120 @@ fn encode(kind: Kind, first: u32, rows: &[u8]) -> Vec<Vec<u8>> {
             planes(&mut c, &ps, 4);
             c
         }
+        Kind::OrdIds => {
+            // iid: its first 8 bytes as a step from the row above (byte planes, as the tx
+            // index's prefixes) | its other 24 txid bytes | n | height above the file's first
+            // (planes: rows are in id order, heights random) | number (planes)
+            let (mut d, mut hs, mut num) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+            let (mut rest, mut nn) = (Vec::with_capacity(n * 24), Vec::with_capacity(n));
+            let mut prev = 0u64;
+            for r in rows.chunks_exact(48) {
+                let x = be_u64(r, 0);
+                d.push(x.wrapping_sub(prev));
+                prev = x;
+                rest.extend_from_slice(&r[8..32]);
+                put_var(&mut nn, be_u32(r, 32) as u64);
+                hs.push(be_u32(r, 36).wrapping_sub(first) as u64);
+                num.push(be_u64(r, 40));
+            }
+            let mut c = Vec::with_capacity(22);
+            planes(&mut c, &d, 8);
+            c.push(rest);
+            c.push(nn);
+            planes(&mut c, &hs, 4);
+            planes(&mut c, &num, 8);
+            c
+        }
+        Kind::OrdNums => {
+            // number (step from the row above: 1 nearly always) | height (step from the row
+            // above, the first from the file's first height) | the iid's txid | its n
+            let mut c: Vec<Vec<u8>> = (0..4).map(|_| Vec::with_capacity(n * 2)).collect();
+            let (mut pn, mut ph) = (0u64, first);
+            for r in rows.chunks_exact(48) {
+                let (num, h) = (be_u64(r, 0), be_u32(r, 8));
+                put_var(&mut c[0], num.wrapping_sub(pn));
+                put_var(&mut c[1], h.wrapping_sub(ph) as u64);
+                c[2].extend_from_slice(&r[12..44]);
+                put_var(&mut c[3], be_u32(r, 44) as u64);
+                (pn, ph) = (num, h);
+            }
+            c
+        }
+        Kind::OrdRecs => {
+            // the iid as I codes it | height (planes) | the record's length | whether the
+            // record named the id's own txid (in hex, as "txs" starts), which is then left out
+            // (one 0 byte in its place) | the records one after another
+            let (mut d, mut hs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            let (mut rest, mut nn, mut lens, mut flags, mut vals) = (Vec::with_capacity(n * 24), Vec::with_capacity(n), Vec::with_capacity(n * 2), Vec::with_capacity(n), Vec::with_capacity(rows.len()));
+            let mut prev = 0u64;
+            for r in RowIter::new(kind, rows) {
+                let x = be_u64(r, 0);
+                d.push(x.wrapping_sub(prev));
+                prev = x;
+                rest.extend_from_slice(&r[8..32]);
+                put_var(&mut nn, be_u32(r, 32) as u64);
+                hs.push(be_u32(r, 36).wrapping_sub(first) as u64);
+                let v = &r[44..];
+                let hex = txid_hex(&r[..32]);
+                let at = (!v.contains(&0)).then(|| find(v, &hex)).flatten();
+                let start = vals.len();
+                match at {
+                    Some(i) => {
+                        flags.push(1);
+                        vals.extend_from_slice(&v[..i]);
+                        vals.push(0);
+                        vals.extend_from_slice(&v[i + 64..]);
+                    }
+                    None => {
+                        flags.push(0);
+                        vals.extend_from_slice(v);
+                    }
+                }
+                put_var(&mut lens, (vals.len() - start) as u64);
+            }
+            let mut c = Vec::with_capacity(17);
+            planes(&mut c, &d, 8);
+            c.push(rest);
+            c.push(nn);
+            planes(&mut c, &hs, 4);
+            c.push(lens);
+            c.push(flags);
+            c.push(vals);
+            c
+        }
+        Kind::OrdLines => {
+            // height (step from the row above) | line hash | whether the moves hash is that of
+            // no moves (most blocks) | the other moves hashes | genesis pieces
+            let mut c: Vec<Vec<u8>> = (0..5).map(|_| Vec::with_capacity(n * 2)).collect();
+            let none = sha256(b"");
+            let mut ph = first;
+            for r in rows.chunks_exact(72) {
+                let h = be_u32(r, 0);
+                put_var(&mut c[0], h.wrapping_sub(ph) as u64);
+                ph = h;
+                c[1].extend_from_slice(&r[4..36]);
+                if r[36..68] == none {
+                    c[2].push(1);
+                } else {
+                    c[2].push(0);
+                    c[3].extend_from_slice(&r[36..68]);
+                }
+                put_var(&mut c[4], be_u32(r, 68) as u64);
+            }
+            c
+        }
     }
+}
+
+/// A txid (internal byte order) as it is shown: hex of its bytes reversed.
+fn txid_hex(t: &[u8]) -> Vec<u8> {
+    let mut b = t[..32].to_vec();
+    b.reverse();
+    hex::encode(b).into_bytes()
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 fn decode(kind: Kind, first: u32, n: usize, c: &[Vec<u8>]) -> Option<Vec<u8>> {
@@ -533,6 +794,108 @@ fn decode(kind: Kind, first: u32, n: usize, c: &[Vec<u8>]) -> Option<Vec<u8>> {
                 out.extend_from_slice(&tx_row(&prev.to_be_bytes(), first.wrapping_add(*h as u32), *p as u32));
             }
         }
+        Kind::OrdIds => {
+            let d = unplanes(&c[..8], n, 8)?;
+            let hs = unplanes(&c[10..14], n, 4)?;
+            let num = unplanes(&c[14..22], n, 8)?;
+            if c[8].len() != n * 24 {
+                return None;
+            }
+            let mut at = 0usize;
+            let mut prev = 0u64;
+            for (((dv, h), num), rest) in d.iter().zip(&hs).zip(&num).zip(c[8].chunks_exact(24)) {
+                prev = prev.wrapping_add(*dv);
+                let mut iid = [0u8; 36];
+                iid[..8].copy_from_slice(&prev.to_be_bytes());
+                iid[8..32].copy_from_slice(rest);
+                iid[32..].copy_from_slice(&u32::try_from(get_var(&c[9], &mut at)?).ok()?.to_be_bytes());
+                out.extend_from_slice(&ord_id_row(&iid, first.wrapping_add(*h as u32), *num));
+            }
+            if at != c[9].len() {
+                return None;
+            }
+        }
+        Kind::OrdNums => {
+            if c[2].len() != n * 32 {
+                return None;
+            }
+            let mut at = [0usize; 4];
+            let (mut pn, mut ph) = (0u64, first);
+            for i in 0..n {
+                let num = pn.wrapping_add(get_var(&c[0], &mut at[0])?);
+                let h = ph.wrapping_add(u32::try_from(get_var(&c[1], &mut at[1])?).ok()?);
+                let mut iid = [0u8; 36];
+                iid[..32].copy_from_slice(&c[2][i * 32..i * 32 + 32]);
+                iid[32..].copy_from_slice(&u32::try_from(get_var(&c[3], &mut at[3])?).ok()?.to_be_bytes());
+                out.extend_from_slice(&ord_num_row(num, h, &iid));
+                (pn, ph) = (num, h);
+            }
+            if at[0] != c[0].len() || at[1] != c[1].len() || at[3] != c[3].len() {
+                return None;
+            }
+        }
+        Kind::OrdRecs => {
+            let d = unplanes(&c[..8], n, 8)?;
+            let hs = unplanes(&c[10..14], n, 4)?;
+            let (rest, nn, lens, flags, vals) = (&c[8], &c[9], &c[14], &c[15], &c[16]);
+            if rest.len() != n * 24 || flags.len() != n {
+                return None;
+            }
+            let (mut an, mut al, mut av) = (0usize, 0usize, 0usize);
+            let mut prev = 0u64;
+            for (((dv, h), r24), flag) in d.iter().zip(&hs).zip(rest.chunks_exact(24)).zip(flags) {
+                prev = prev.wrapping_add(*dv);
+                let mut iid = [0u8; 36];
+                iid[..8].copy_from_slice(&prev.to_be_bytes());
+                iid[8..32].copy_from_slice(r24);
+                iid[32..].copy_from_slice(&u32::try_from(get_var(nn, &mut an)?).ok()?.to_be_bytes());
+                let len = usize::try_from(get_var(lens, &mut al)?).ok()?;
+                let v = vals.get(av..av.checked_add(len)?)?;
+                av += len;
+                let rec: std::borrow::Cow<[u8]> = match *flag {
+                    0 => v.into(),
+                    1 => {
+                        let z = v.iter().position(|b| *b == 0)?;
+                        [&v[..z], &txid_hex(&iid[..32])[..], &v[z + 1..]].concat().into()
+                    }
+                    _ => return None,
+                };
+                if rec.len() > MAX_VALUE {
+                    return None;
+                }
+                out.extend_from_slice(&ord_rec_row(&iid, first.wrapping_add(*h as u32), &rec));
+            }
+            if an != nn.len() || al != lens.len() || av != vals.len() {
+                return None;
+            }
+        }
+        Kind::OrdLines => {
+            if c[1].len() != n * 32 || c[2].len() != n {
+                return None;
+            }
+            let none = sha256(b"");
+            let (mut a0, mut a3, mut a4) = (0usize, 0usize, 0usize);
+            let mut ph = first;
+            for i in 0..n {
+                let h = ph.wrapping_add(u32::try_from(get_var(&c[0], &mut a0)?).ok()?);
+                ph = h;
+                let mut v = [0u8; 68];
+                v[..32].copy_from_slice(&c[1][i * 32..i * 32 + 32]);
+                match c[2][i] {
+                    1 => v[32..64].copy_from_slice(&none),
+                    0 => {
+                        v[32..64].copy_from_slice(c[3].get(a3..a3 + 32)?);
+                        a3 += 32;
+                    }
+                    _ => return None,
+                }
+                v[64..].copy_from_slice(&u32::try_from(get_var(&c[4], &mut a4)?).ok()?.to_be_bytes());
+                out.extend_from_slice(&ord_line_row(h, &v));
+            }
+            if a0 != c[0].len() || a3 != c[3].len() || a4 != c[4].len() {
+                return None;
+            }
+        }
     }
     Some(out)
 }
@@ -572,7 +935,7 @@ fn unpack(kind: Kind, first: u32, n: usize, data: &[u8]) -> Option<Vec<u8>> {
         let raw = be_u32(data.get(at..at + 8)?, 0) as usize;
         let len = be_u32(data, at + 4) as usize;
         at += 8;
-        if raw > n * 32 {
+        if raw > kind.max_col_raw(n) {
             return None;
         }
         if len == 0 {
@@ -629,8 +992,9 @@ pub struct Writer {
     tmp: PathBuf,
     file: File,
     offset: u64,
-    /// The open block's rows.
+    /// The open block's rows, and how many.
     buf: Vec<u8>,
+    buf_rows: usize,
     /// Full blocks waiting to be compressed.
     pending: Vec<Vec<u8>>,
     keys: Vec<u8>,
@@ -673,6 +1037,7 @@ impl Writer {
             file,
             offset: HEADER_LEN as u64,
             buf: Vec::new(),
+            buf_rows: 0,
             pending: Vec::new(),
             keys: Vec::new(),
             offsets: Vec::new(),
@@ -694,8 +1059,11 @@ impl Writer {
     /// Add a row. Rows must come in strictly rising key order, with heights inside the span.
     pub fn push(&mut self, row: &[u8]) -> Result<()> {
         let k = self.meta.kind;
-        if row.len() != k.row_len() {
+        if row_size(k, row) != Some(row.len()) {
             return Err(bad(&self.path, "row of the wrong size"));
+        }
+        if k.var() && self.buf.len() + row.len() > k.block_rows() * k.row_len() + MAX_BLOCK_VALUES {
+            return Err(bad(&self.path, format!("a block's values would pass {MAX_BLOCK_VALUES} bytes")));
         }
         let key = &row[..k.key_len()];
         if self.rows > 0 && key <= self.last.as_slice() {
@@ -708,8 +1076,10 @@ impl Writer {
         self.last.clear();
         self.last.extend_from_slice(key);
         self.buf.extend_from_slice(row);
+        self.buf_rows += 1;
         self.rows += 1;
-        if self.buf.len() == k.block_rows() * k.row_len() {
+        if self.buf_rows == k.block_rows() {
+            self.buf_rows = 0;
             self.pending.push(std::mem::take(&mut self.buf));
             if self.pending.len() >= self.threads {
                 self.flush_pending()?;
@@ -788,18 +1158,20 @@ impl Writer {
             t.0.is_empty().then_some((offset, rows, last, keys, offsets, hashes, fhashes, buf))
         };
         let (offset, rows, last, keys, offsets, hashes, fhashes, buf) = parse().ok_or_else(|| bad(&path, "bad saved writer state"))?;
+        let buf_rows = split_rows(meta.kind, &buf).map(|r| r.len()).filter(|n| *n < meta.kind.block_rows()).ok_or_else(|| bad(&path, "bad saved writer state"))?;
         let mut file = std::fs::OpenOptions::new().write(true).open(&tmp).map_err(io)?;
         if file.metadata().map_err(io)?.len() < offset {
             return Err(bad(&tmp, "shorter than its saved state"));
         }
         file.set_len(offset).map_err(io)?;
         file.seek(SeekFrom::Start(offset)).map_err(io)?;
-        Ok(Writer { meta, level, threads: threads.max(1), path, tmp, file, offset, buf, pending: Vec::new(), keys, offsets, hashes, fhashes, rows, last })
+        Ok(Writer { meta, level, threads: threads.max(1), path, tmp, file, offset, buf, buf_rows, pending: Vec::new(), keys, offsets, hashes, fhashes, rows, last })
     }
 
     /// Write the last block, the footer and the trailer; sync; give the file its name.
     pub fn finish(mut self) -> Result<FileInfo> {
         if !self.buf.is_empty() {
+            self.buf_rows = 0;
             self.pending.push(std::mem::take(&mut self.buf));
         }
         self.flush_pending()?;
@@ -850,6 +1222,164 @@ fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A file without its blocks: its header, footer and trailer, checked as [`Reader::open`] checks them (the
+/// checksum, the file id, the block offsets and first keys). What a fetch from other arcades takes first
+/// (docs/INDEXINIT.md §3.2): with it, every block that comes after is checked on its own against its row hash
+/// and filter hash, before the whole file is in.
+#[derive(Clone, Debug)]
+pub struct Skeleton {
+    pub meta: Meta,
+    pub rows: u64,
+    /// The file's length.
+    pub bytes: u64,
+    pub id: [u8; 32],
+    /// The checksum (over the header, the footer and the trailer up to the id): files with the same id and checksum
+    /// have their blocks at the same offsets, so their pieces can be mixed.
+    pub sum: [u8; 32],
+    keys: Vec<u8>,
+    /// One more than there are blocks: the last entry is where the footer starts.
+    offsets: Vec<u64>,
+    hashes: Vec<[u8; 32]>,
+    fhashes: Vec<[u8; 32]>,
+}
+
+impl Skeleton {
+    /// From a file's first HEADER_LEN bytes, its bytes from the footer on (footer and trailer) and its length.
+    pub fn parse(header: &[u8], tail: &[u8], bytes: u64) -> std::result::Result<Skeleton, String> {
+        if header.len() != HEADER_LEN || tail.len() < TRAILER_LEN || bytes < (HEADER_LEN + TRAILER_LEN) as u64 {
+            return Err("too short".into());
+        }
+        let (foot, t) = tail.split_at(tail.len() - TRAILER_LEN);
+        let header: [u8; HEADER_LEN] = header.try_into().unwrap();
+        let s = Self::of_parts(&header, foot, t, bytes)?;
+        if s.foot_offset() + tail.len() as u64 != bytes {
+            return Err("footer does not fit the file".into());
+        }
+        Ok(s)
+    }
+
+    /// The footer's offset and length that the trailer `t` states, checked to fit a file of `bytes`.
+    fn footer_at(meta: &Meta, t: &[u8], bytes: u64) -> std::result::Result<(u64, u64), String> {
+        if &t[84..92] != END_MAGIC {
+            return Err("no end mark (cut short?)".into());
+        }
+        let (rows, blocks, foot_off) = (be_u64(t, 0), be_u32(t, 8) as u64, be_u64(t, 12));
+        let entry = (meta.kind.key_len() + 72) as u64;
+        if blocks != rows.div_ceil(meta.kind.block_rows() as u64) || foot_off < HEADER_LEN as u64 || foot_off.checked_add(blocks * entry + TRAILER_LEN as u64) != Some(bytes) {
+            return Err("footer does not fit the file".into());
+        }
+        // Nothing is allocated from a length the file states before it is checked: the
+        // footer is at most MAX_FOOTER, a block at most the kind's largest.
+        if blocks * entry > MAX_FOOTER {
+            return Err("footer larger than any index file has".into());
+        }
+        Ok((foot_off, blocks * entry))
+    }
+
+    fn of_parts(header: &[u8; HEADER_LEN], foot: &[u8], t: &[u8], bytes: u64) -> std::result::Result<Skeleton, String> {
+        let meta = Meta::parse(header).map_err(String::from)?;
+        let (foot_off, foot_len) = Self::footer_at(&meta, t, bytes)?;
+        if foot.len() as u64 != foot_len {
+            return Err("footer does not fit the file".into());
+        }
+        let rows = be_u64(t, 0);
+        let kl = meta.kind.key_len();
+        let entry = kl + 72;
+        if sha256(&[&header[..], foot, &t[..52]].concat())[..] != t[52..84] {
+            return Err("checksum mismatch".into());
+        }
+        let n = foot.len() / entry;
+        let (mut keys, mut offsets) = (Vec::with_capacity(n * kl), Vec::with_capacity(n + 1));
+        let (mut hashes, mut fhashes) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for e in foot.chunks_exact(entry) {
+            keys.extend_from_slice(&e[..kl]);
+            offsets.push(be_u64(e, kl));
+            hashes.push(e[kl + 8..kl + 40].try_into().unwrap());
+            fhashes.push(e[kl + 40..].try_into().unwrap());
+        }
+        offsets.push(foot_off);
+        let max = meta.kind.max_block_bytes();
+        let fl = meta.kind.filter_len() as u64;
+        if offsets[0] != HEADER_LEN as u64 || offsets.windows(2).any(|w| w[0] >= w[1] || w[1] - w[0] > max || w[1] - w[0] < fl) {
+            return Err("bad block offsets".into());
+        }
+        if keys.chunks_exact(kl).zip(keys.chunks_exact(kl).skip(1)).any(|(a, b)| a >= b) {
+            return Err("block first keys out of order".into());
+        }
+        let id: [u8; 32] = t[20..52].try_into().unwrap();
+        if file_id(header, rows, &keys, &hashes, &fhashes) != id {
+            return Err("file id mismatch".into());
+        }
+        Ok(Skeleton { meta, rows, bytes, id, sum: t[52..84].try_into().unwrap(), keys, offsets, hashes, fhashes })
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.hashes.len()
+    }
+
+    /// Where the footer starts: the file's bytes from here on are the skeleton's tail.
+    pub fn foot_offset(&self) -> u64 {
+        *self.offsets.last().unwrap()
+    }
+
+    /// Block `i`'s offset and length in the file.
+    pub fn block_span(&self, i: usize) -> (u64, u64) {
+        (self.offsets[i], self.offsets[i + 1] - self.offsets[i])
+    }
+
+    fn first_key(&self, i: usize) -> &[u8] {
+        let kl = self.meta.kind.key_len();
+        &self.keys[i * kl..(i + 1) * kl]
+    }
+
+    /// Block `i`'s rows from its stored bytes (filter, then columns), checked against its filter hash, its row hash
+    /// and its first key; with `filter`, its filter is also rebuilt from the rows (as [`Reader::verify`]).
+    pub fn check_block(&self, i: usize, data: &[u8], filter: bool) -> std::result::Result<Vec<u8>, String> {
+        let k = self.meta.kind;
+        if i >= self.blocks() {
+            return Err(format!("no block {i}"));
+        }
+        let n = if i + 1 == self.blocks() { self.rows as usize - i * k.block_rows() } else { k.block_rows() };
+        if data.len() as u64 > k.max_block_bytes() || (data.len() as u64) < k.filter_len() as u64 {
+            return Err(format!("block {i} is longer or shorter than a block can be"));
+        }
+        let (f, cols) = data.split_at(k.filter_len());
+        if sha256(f) != self.fhashes[i] {
+            return Err(format!("block {i} is damaged (filter hash mismatch)"));
+        }
+        let rows = unpack(k, self.meta.first, n, cols).ok_or_else(|| format!("block {i} is damaged (does not decode)"))?;
+        if split_rows(k, &rows).map(|r| r.len()) != Some(n) || sha256(&rows) != self.hashes[i] {
+            return Err(format!("block {i} is damaged (row hash mismatch)"));
+        }
+        if rows[..k.key_len()] != *self.first_key(i) {
+            return Err(format!("block {i} does not start with its listed key"));
+        }
+        if filter && sha256(&make_filter(k, &rows, k.filter_len())) != self.fhashes[i] {
+            return Err(format!("block {i}'s filter is not its rows' filter"));
+        }
+        Ok(rows)
+    }
+
+    /// The file's blocks cut into pieces of about `target` bytes each (at least one block): (first block, end
+    /// block) per piece. Every holder of the same skeleton cuts the same pieces.
+    pub fn pieces(&self, target: u64) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let (mut first, mut bytes) = (0usize, 0u64);
+        for i in 0..self.blocks() {
+            bytes += self.offsets[i + 1] - self.offsets[i];
+            if bytes >= target {
+                out.push((first, i + 1));
+                first = i + 1;
+                bytes = 0;
+            }
+        }
+        if first < self.blocks() {
+            out.push((first, self.blocks()));
+        }
+        out
+    }
+}
+
 /// An open file: its header and block list in memory (one entry per block: first key,
 /// offset, row hash, filter hash), its blocks read and checked one at a time.
 pub struct Reader {
@@ -859,11 +1389,7 @@ pub struct Reader {
     pub id: [u8; 32],
     path: PathBuf,
     file: File,
-    keys: Vec<u8>,
-    /// One more than there are blocks: the last entry is where the footer starts.
-    offsets: Vec<u64>,
-    hashes: Vec<[u8; 32]>,
-    fhashes: Vec<[u8; 32]>,
+    sk: Skeleton,
 }
 
 impl Reader {
@@ -880,47 +1406,36 @@ impl Reader {
         let meta = Meta::parse(&header).map_err(|e| bad(path, e))?;
         let mut t = [0u8; TRAILER_LEN];
         read_at(&file, &mut t, bytes - TRAILER_LEN as u64).map_err(|e| bad(path, e))?;
-        if &t[84..92] != END_MAGIC {
-            return Err(bad(path, "no end mark (cut short?)"));
-        }
-        let (rows, blocks, foot_off) = (be_u64(&t, 0), be_u32(&t, 8) as u64, be_u64(&t, 12));
-        let kl = meta.kind.key_len();
-        let entry = (kl + 72) as u64;
-        if blocks != rows.div_ceil(meta.kind.block_rows() as u64) || foot_off < HEADER_LEN as u64 || foot_off.checked_add(blocks * entry + TRAILER_LEN as u64) != Some(bytes) {
-            return Err(bad(path, "footer does not fit the file"));
-        }
-        // Nothing is allocated from a length the file states before it is checked: the
-        // footer is at most MAX_FOOTER, a block at most the kind's largest.
-        if blocks * entry > MAX_FOOTER {
-            return Err(bad(path, "footer larger than any index file has"));
-        }
-        let mut foot = vec![0u8; (blocks * entry) as usize];
+        let (foot_off, foot_len) = Skeleton::footer_at(&meta, &t, bytes).map_err(|e| bad(path, e))?;
+        let mut foot = vec![0u8; foot_len as usize];
         read_at(&file, &mut foot, foot_off).map_err(|e| bad(path, e))?;
-        if sha256(&[&header[..], &foot[..], &t[..52]].concat())[..] != t[52..84] {
-            return Err(bad(path, "checksum mismatch"));
+        let sk = Skeleton::of_parts(&header, &foot, &t, bytes).map_err(|e| bad(path, e))?;
+        Ok(Reader { meta: sk.meta, rows: sk.rows, bytes, id: sk.id, path: path.to_path_buf(), file, sk })
+    }
+
+    /// The file's skeleton (header, footer and trailer, parsed).
+    pub fn skeleton(&self) -> &Skeleton {
+        &self.sk
+    }
+
+    /// The file's header and its bytes from the footer on: what [`Skeleton::parse`] reads.
+    pub fn skeleton_bytes(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut header = vec![0u8; HEADER_LEN];
+        read_at(&self.file, &mut header, 0).map_err(|e| bad(&self.path, e))?;
+        let at = self.sk.foot_offset();
+        let mut tail = vec![0u8; (self.bytes - at) as usize];
+        read_at(&self.file, &mut tail, at).map_err(|e| bad(&self.path, e))?;
+        Ok((header, tail))
+    }
+
+    /// The file's bytes `at .. at + len` (a piece served to another arcade).
+    pub fn raw(&self, at: u64, len: u64) -> Result<Vec<u8>> {
+        if at.checked_add(len).is_none_or(|e| e > self.bytes) || len > 64 << 20 {
+            return Err(bad(&self.path, "bytes outside the file"));
         }
-        let (mut keys, mut offsets) = (Vec::with_capacity(blocks as usize * kl), Vec::with_capacity(blocks as usize + 1));
-        let (mut hashes, mut fhashes) = (Vec::with_capacity(blocks as usize), Vec::with_capacity(blocks as usize));
-        for e in foot.chunks_exact(entry as usize) {
-            keys.extend_from_slice(&e[..kl]);
-            offsets.push(be_u64(e, kl));
-            hashes.push(e[kl + 8..kl + 40].try_into().unwrap());
-            fhashes.push(e[kl + 40..].try_into().unwrap());
-        }
-        offsets.push(foot_off);
-        let max = meta.kind.max_block_bytes();
-        let fl = meta.kind.filter_len() as u64;
-        if offsets[0] != HEADER_LEN as u64 || offsets.windows(2).any(|w| w[0] >= w[1] || w[1] - w[0] > max || w[1] - w[0] < fl) {
-            return Err(bad(path, "bad block offsets"));
-        }
-        if keys.chunks_exact(kl).zip(keys.chunks_exact(kl).skip(1)).any(|(a, b)| a >= b) {
-            return Err(bad(path, "block first keys out of order"));
-        }
-        let id: [u8; 32] = t[20..52].try_into().unwrap();
-        if file_id(&header, rows, &keys, &hashes, &fhashes) != id {
-            return Err(bad(path, "file id mismatch"));
-        }
-        Ok(Reader { meta, rows, bytes, id, path: path.to_path_buf(), file, keys, offsets, hashes, fhashes })
+        let mut b = vec![0u8; len as usize];
+        read_at(&self.file, &mut b, at).map_err(|e| bad(&self.path, e))?;
+        Ok(b)
     }
 
     pub fn path(&self) -> &Path {
@@ -928,36 +1443,23 @@ impl Reader {
     }
 
     pub fn blocks(&self) -> usize {
-        self.hashes.len()
+        self.sk.blocks()
     }
 
     fn first_key(&self, i: usize) -> &[u8] {
-        let kl = self.meta.kind.key_len();
-        &self.keys[i * kl..(i + 1) * kl]
+        self.sk.first_key(i)
     }
 
     /// Block `i`'s rows, checked against its row hash.
     pub fn block(&self, i: usize) -> Result<Vec<u8>> {
         let k = self.meta.kind;
-        let n = if i + 1 == self.blocks() { self.rows as usize - i * k.block_rows() } else { k.block_rows() };
-        let len = self.offsets[i + 1] - self.offsets[i];
+        let (at, len) = self.sk.block_span(i);
         if len > k.max_block_bytes() {
             return Err(bad(&self.path, format!("block {i} is longer than a block can be")));
         }
         let mut data = vec![0u8; len as usize];
-        read_at(&self.file, &mut data, self.offsets[i]).map_err(|e| bad(&self.path, e))?;
-        let (filter, data) = data.split_at(k.filter_len());
-        if sha256(filter) != self.fhashes[i] {
-            return Err(bad(&self.path, format!("block {i} is damaged (filter hash mismatch)")));
-        }
-        let rows = unpack(k, self.meta.first, n, data).ok_or_else(|| bad(&self.path, format!("block {i} is damaged (does not decode)")))?;
-        if rows.len() != n * k.row_len() || sha256(&rows) != self.hashes[i] {
-            return Err(bad(&self.path, format!("block {i} is damaged (row hash mismatch)")));
-        }
-        if rows[..k.key_len()] != *self.first_key(i) {
-            return Err(bad(&self.path, format!("block {i} does not start with its listed key")));
-        }
-        Ok(rows)
+        read_at(&self.file, &mut data, at).map_err(|e| bad(&self.path, e))?;
+        self.sk.check_block(i, &data, false).map_err(|e| bad(&self.path, e))
     }
 
     /// Whether block `i` may hold rows whose key starts with `prefix` (false: it holds
@@ -967,8 +1469,8 @@ impl Reader {
         let k = self.meta.kind;
         let Some(key) = prefix.get(..k.filter_key_len()) else { return Ok(true) };
         let mut filter = vec![0u8; k.filter_len()];
-        read_at(&self.file, &mut filter, self.offsets[i]).map_err(|e| bad(&self.path, e))?;
-        if sha256(&filter) != self.fhashes[i] {
+        read_at(&self.file, &mut filter, self.sk.offsets[i]).map_err(|e| bad(&self.path, e))?;
+        if sha256(&filter) != self.sk.fhashes[i] {
             return Err(bad(&self.path, format!("block {i} is damaged (filter hash mismatch)")));
         }
         Ok(filter_has(&filter, key))
@@ -1000,7 +1502,7 @@ impl Reader {
             if !self.may_hold(i, prefix)? {
                 continue;
             }
-            for row in self.block(i)?.chunks_exact(k.row_len()) {
+            for row in RowIter::new(k, &self.block(i)?) {
                 let key = &row[..k.key_len()];
                 if key.starts_with(prefix) {
                     f(row);
@@ -1010,6 +1512,36 @@ impl Reader {
             }
         }
         Ok(())
+    }
+
+    /// Rows in order from the first whose key is at or above `from`, while `f` says to go on
+    /// (returns true). Reads a block at a time (no filters: a range is not one key).
+    pub fn scan_from(&self, from: &[u8], mut f: impl FnMut(&[u8]) -> bool) -> Result<()> {
+        let k = self.meta.kind;
+        let n = self.blocks();
+        // The last block starting at or below `from` holds its first rows.
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.first_key(mid) <= from {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for i in lo.saturating_sub(1)..n {
+            for row in RowIter::new(k, &self.block(i)?) {
+                if &row[..k.key_len()] >= from && !f(row) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first key of the file's first block (None: no rows).
+    pub fn first_row_key(&self) -> Option<&[u8]> {
+        (self.blocks() > 0).then(|| self.first_key(0))
     }
 
     /// The row with exactly this key.
@@ -1022,7 +1554,7 @@ impl Reader {
     /// Every row in order.
     pub fn for_each_row(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         for i in 0..self.blocks() {
-            for row in self.block(i)?.chunks_exact(self.meta.kind.row_len()) {
+            for row in RowIter::new(self.meta.kind, &self.block(i)?) {
                 f(row)?;
             }
         }
@@ -1037,10 +1569,10 @@ impl Reader {
         let mut seen = 0u64;
         for i in 0..self.blocks() {
             let rows = self.block(i)?;
-            if sha256(&make_filter(k, &rows, k.filter_len())) != self.fhashes[i] {
+            if sha256(&make_filter(k, &rows, k.filter_len())) != self.sk.fhashes[i] {
                 return Err(bad(&self.path, format!("block {i}'s filter is not its rows' filter")));
             }
-            for row in rows.chunks_exact(k.row_len()) {
+            for row in RowIter::new(k, &rows) {
                 let key = &row[..k.key_len()];
                 let h = k.height_of(row);
                 if (seen > 0 && key <= last.as_slice()) || h < self.meta.first || h > self.meta.last {
@@ -1077,12 +1609,12 @@ impl<'a> Cursor<'a> {
 
     /// The row the cursor is on (None at the end).
     pub fn row(&self) -> Option<&[u8]> {
-        let n = self.reader.meta.kind.row_len();
-        self.rows.get(self.at..self.at + n)
+        let rest = self.rows.get(self.at..)?;
+        rest.get(..row_size(self.reader.meta.kind, rest)?)
     }
 
     pub fn advance(&mut self) -> Result<()> {
-        self.at += self.reader.meta.kind.row_len();
+        self.at += self.row().map(|r| r.len()).unwrap_or(0);
         if self.at >= self.rows.len() && self.block + 1 < self.reader.blocks() {
             self.block += 1;
             self.rows = self.reader.block(self.block)?;
@@ -1141,7 +1673,7 @@ mod tests {
         let mut s = seed | 1;
         let span = (last - first + 1) as u64;
         let mut rows: Vec<Vec<u8>> = (0..n)
-            .map(|_| match kind {
+            .map(|i| match kind {
                 Kind::Hist => {
                     let mut sid = [0u8; 21];
                     // Few scripts, so most have several rows.
@@ -1157,6 +1689,41 @@ mod tests {
                     spend_row(sh - (age as u32).min(sh), (rnd(&mut s) % 2500) as u32, (rnd(&mut s) % 4) as u32, sh, (rnd(&mut s) % 2500) as u32, (rnd(&mut s) % 3) as u32).to_vec()
                 }
                 Kind::Txs => tx_row(&rnd(&mut s).to_be_bytes(), first + (rnd(&mut s) % span) as u32, (rnd(&mut s) % 3000) as u32).to_vec(),
+                Kind::OrdIds | Kind::OrdNums | Kind::OrdRecs => {
+                    let mut iid = [0u8; 36];
+                    iid[..32].copy_from_slice(&sha256(&rnd(&mut s).to_be_bytes()));
+                    let e = if rnd(&mut s).is_multiple_of(8) { (rnd(&mut s) % 3) as u32 } else { 0 };
+                    iid[32..].copy_from_slice(&e.to_be_bytes());
+                    // Numbers rise with heights (cursed ones, two's complement, now and then).
+                    let at = rnd(&mut s) % span;
+                    let num = if rnd(&mut s).is_multiple_of(10) { u64::MAX - rnd(&mut s) % 1_000_000 } else { at * 1000 + rnd(&mut s) % 1000 };
+                    let h = first + at as u32;
+                    match kind {
+                        Kind::OrdIds => ord_id_row(&iid, h, num).to_vec(),
+                        Kind::OrdNums => ord_num_row(num, h, &iid).to_vec(),
+                        _ => {
+                            let hex = String::from_utf8(txid_hex(&iid[..32])).unwrap();
+                            let rec = match rnd(&mut s) % 6 {
+                                // What the ord index writes (keys sorted), the id's txid first in "txs".
+                                0..=2 => format!(r#"{{"ct":"text/plain;charset=utf-8","h":{h},"n":{num},"p":{},"pieces":1,"proto":"prc-20","size":{},"txs":["{hex}"]}}"#, rnd(&mut s) % 900, rnd(&mut s) % 300).into_bytes(),
+                                3 => format!(r#"{{"burned":{h},"ct":"image/png","h":{h},"n":{num},"p":3,"pieces":2,"size":9000,"txs":["{hex}","{}"]}}"#, hex::encode(sha256(&iid))).into_bytes(),
+                                // Bytes the coding must carry as they are: a 0 byte with the
+                                // txid there too, nothing, the txid twice.
+                                4 => [&[0u8, 7][..], hex.as_bytes()].concat(),
+                                _ => if rnd(&mut s).is_multiple_of(2) { Vec::new() } else { format!("{hex}{hex}").into_bytes() },
+                            };
+                            ord_rec_row(&iid, h, &rec)
+                        }
+                    }
+                }
+                Kind::OrdLines => {
+                    let mut v = [0u8; 68];
+                    v[..32].copy_from_slice(&sha256(&rnd(&mut s).to_be_bytes()));
+                    v[32..64].copy_from_slice(&if rnd(&mut s).is_multiple_of(4) { sha256(&rnd(&mut s).to_be_bytes()) } else { sha256(b"") });
+                    v[64..].copy_from_slice(&((rnd(&mut s) % 5) as u32).to_be_bytes());
+                    // Heights apart (one row a height): spread over the span.
+                    ord_line_row(first + (i as u64 * span / n as u64) as u32, &v).to_vec()
+                }
             })
             .collect();
         rows.sort();
@@ -1281,7 +1848,18 @@ mod tests {
             spend_row(u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0, 0).to_vec(),
         ];
         let t = vec![tx_row(&[0; 8], 0, 0).to_vec(), tx_row(&[0; 8], u32::MAX, u32::MAX).to_vec(), tx_row(&[255; 8], 0, 7).to_vec(), tx_row(&[255; 8], u32::MAX, u32::MAX).to_vec()];
-        for (kind, rows) in [(Kind::Hist, h), (Kind::Spends, p), (Kind::Txs, t)] {
+        let iid0 = [0u8; 36];
+        let iid1 = [255u8; 36];
+        let ids = vec![ord_id_row(&iid0, 0, 0).to_vec(), ord_id_row(&[[0u8; 35].as_slice(), &[1]].concat().try_into().unwrap(), u32::MAX, u64::MAX).to_vec(), ord_id_row(&iid1, 0, u64::MAX).to_vec()];
+        let nums = vec![ord_num_row(0, u32::MAX, &iid1).to_vec(), ord_num_row(1, 0, &iid0).to_vec(), ord_num_row(u64::MAX, u32::MAX, &iid1).to_vec()];
+        let hex1 = txid_hex(&iid1);
+        let recs = vec![
+            ord_rec_row(&iid0, u32::MAX, b""),
+            ord_rec_row(&[[0u8; 35].as_slice(), &[9]].concat().try_into().unwrap(), 0, &[0u8; 3]),
+            ord_rec_row(&iid1, 0, &[hex1.clone(), vec![b'x'; MAX_VALUE - 64]].concat()),
+        ];
+        let lines = vec![ord_line_row(0, &[0; 68]).to_vec(), ord_line_row(1, &[255; 68]).to_vec(), ord_line_row(u32::MAX, &[[0u8; 32], sha256(b""), [0; 32]].concat()[..68].try_into().unwrap()).to_vec()];
+        for (kind, rows) in [(Kind::Hist, h), (Kind::Spends, p), (Kind::Txs, t), (Kind::OrdIds, ids), (Kind::OrdNums, nums), (Kind::OrdRecs, recs), (Kind::OrdLines, lines)] {
             let info = write(dir.path(), m(kind), &rows, 3, 1);
             let r = Reader::open(&info.path).unwrap();
             r.verify().unwrap();
@@ -1306,6 +1884,8 @@ mod tests {
                 Kind::Hist => 21,
                 Kind::Spends => 4,
                 Kind::Txs => 1,
+                Kind::OrdIds | Kind::OrdRecs | Kind::OrdLines => 2,
+                Kind::OrdNums => 6,
             };
             for i in (0..rows.len()).step_by(rows.len() / 40) {
                 let pre = &rows[i][..plen];
@@ -1336,7 +1916,7 @@ mod tests {
             let fl = kind.filter_key_len();
             // Every key of a block is in its filter (no false negatives).
             for i in 0..r.blocks() {
-                for row in r.block(i).unwrap().chunks_exact(kind.row_len()) {
+                for row in RowIter::new(kind, &r.block(i).unwrap()) {
                     assert!(r.may_hold(i, &row[..fl]).unwrap());
                 }
             }
@@ -1424,6 +2004,39 @@ mod tests {
         }
     }
 
+    /// A file of every kind (the ord kinds' rows of their own size included) is checked from its skeleton one block
+    /// at a time, as a fetch checks the pieces it takes: the blocks read back as the rows, a damaged block or another
+    /// block's bytes are refused.
+    #[test]
+    fn every_kind_checks_block_by_block_from_its_skeleton() {
+        let dir = tempfile::tempdir().unwrap();
+        for kind in Kind::ALL {
+            let rows = sample(kind, kind.block_rows() * 2 + 50, 0, 9_999, 23);
+            let info = write(dir.path(), meta(kind, 0, 9_999), &rows, 3, 2);
+            let r = Reader::open(&info.path).unwrap();
+            let (h, tail) = r.skeleton_bytes().unwrap();
+            let sk = Skeleton::parse(&h, &tail, r.bytes).unwrap();
+            assert_eq!((sk.id, sk.sum, sk.rows, sk.blocks()), (r.id, r.skeleton().sum, rows.len() as u64, r.blocks()), "{kind:?}");
+            let mut back = Vec::new();
+            for (b0, b1) in sk.pieces(1) {
+                for i in b0..b1 {
+                    let (at, len) = sk.block_span(i);
+                    let data = r.raw(at, len).unwrap();
+                    back.extend(sk.check_block(i, &data, true).unwrap());
+                    let mut bad = data.clone();
+                    let mid = bad.len() / 2;
+                    for b in &mut bad[mid..mid + 16] {
+                        *b ^= 0xff;
+                    }
+                    assert!(sk.check_block(i, &bad, true).is_err(), "{kind:?} block {i} damaged");
+                    assert!(sk.check_block((i + 1) % sk.blocks(), &data, true).is_err(), "{kind:?} block {i} as another");
+                }
+            }
+            assert_eq!(back, rows.concat(), "{kind:?}");
+            assert!(sk.check_block(sk.blocks(), &[], true).is_err());
+        }
+    }
+
     #[test]
     fn writer_refuses_bad_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -1436,6 +2049,23 @@ mod tests {
         assert!(w.push(&hist_row(&[255; 21], 9_999, 0, 1, 0)).is_err(), "below the span");
         assert!(w.push(&hist_row(&[255; 21], 20_000, 0, 1, 0)).is_err(), "above the span");
         w.push(&rows[6]).unwrap();
+        // Records: the length must be the record's, no record over MAX_VALUE, no block's
+        // records over MAX_BLOCK_VALUES.
+        let mut w2 = Writer::create(dir.path(), meta(Kind::OrdRecs, 10_000, 19_999), 3, 1).unwrap();
+        let mut row = ord_rec_row(&[1; 36], 10_000, b"abc");
+        row.push(b'd');
+        assert!(w2.push(&row).is_err(), "the length says 3, the row holds 4");
+        assert!(w2.push(&ord_rec_row(&[1; 36], 10_000, &vec![1u8; MAX_VALUE + 1])).is_err(), "a record too long");
+        w2.push(&ord_rec_row(&[1; 36], 10_000, b"abc")).unwrap();
+        let mut id = [2u8; 36];
+        let mut held = 0usize;
+        let refused = (0..8).any(|i| {
+            id[35] = i;
+            let r = w2.push(&ord_rec_row(&id, 10_000, &vec![1u8; MAX_VALUE]));
+            held += r.is_ok() as usize;
+            r.is_err()
+        });
+        assert!(refused && held == MAX_BLOCK_VALUES / MAX_VALUE, "{held} records of the most bytes in one block");
         // Nothing has the final name until finish.
         assert!(!dir.path().join(meta(Kind::Hist, 10_000, 19_999).file_name()).exists());
         assert_eq!(w.finish().unwrap().rows, 2);

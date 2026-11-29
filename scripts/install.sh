@@ -74,9 +74,12 @@ prebuilt() {
 have_libclang() {
   ls /usr/lib/llvm-*/lib/libclang*.so* /usr/lib*/libclang*.so* /usr/lib/*-linux-gnu/libclang*.so* >/dev/null 2>&1
 }
+have_gmp() {
+  ls /usr/include/gmp.h /usr/include/*/gmp.h /usr/local/include/gmp.h >/dev/null 2>&1
+}
 needs_tools() {
-  ! command -v cc >/dev/null || ! command -v pkg-config >/dev/null || ! have_libclang \
-    || ! pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null
+  ! command -v cc >/dev/null || ! command -v pkg-config >/dev/null || ! have_libclang || ! command -v cmake >/dev/null \
+    || ! have_gmp || ! pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null
 }
 latest_tag() {
   curl -fsSL "https://api.github.com/repos/$OWNER_REPO/releases/latest" 2>/dev/null \
@@ -87,7 +90,7 @@ from_source() {
   say "Building Arcade V1.0 ($BRANCH) from source (the first build takes 10-20 minutes)..."
   if needs_tools; then
     if command -v apt-get >/dev/null; then
-      local pkgs=(build-essential pkg-config clang libclang-dev curl ca-certificates) p
+      local pkgs=(build-essential pkg-config clang libclang-dev cmake libgmp-dev curl ca-certificates) p
       # Older releases (Ubuntu 20.04, Mint 20) have no webkit2gtk-4.1: the app is then skipped, the rest installs.
       for p in libwebkit2gtk-4.1-dev libgtk-3-dev; do
         if apt-cache show "$p" >/dev/null 2>&1; then pkgs+=("$p"); fi
@@ -97,9 +100,10 @@ from_source() {
       "${sudo[@]}" apt-get update -q <"$TTY"
       "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${pkgs[@]}" <"$TTY"
     else
-      echo "Install a C compiler, pkg-config, clang/libclang and (for the desktop app) webkit2gtk-4.1 + gtk3" >&2
+      echo "Install a C/C++ compiler, pkg-config, clang/libclang, cmake, the GMP headers and (for the desktop app)" >&2
+      echo "webkit2gtk-4.1 + gtk3" >&2
       echo "development files with your package manager, then run this again." >&2
-      if ! command -v cc >/dev/null || ! command -v pkg-config >/dev/null || ! have_libclang; then exit 1; fi
+      if ! command -v cc >/dev/null || ! command -v pkg-config >/dev/null || ! have_libclang || ! command -v cmake >/dev/null || ! have_gmp; then exit 1; fi
     fi
   fi
   if ! command -v cargo >/dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then

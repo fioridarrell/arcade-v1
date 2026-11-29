@@ -19,6 +19,10 @@ pub fn catch_up(node: &Node) -> Result<u32, String> {
         if crate::lxfetch::walk_waits(node.params.key, name) {
             continue; // a copy of this index is on its way (crate::lxfetch, crate::dxfetch)
         }
+        // Built in bulk from the stored blocks instead (crate::ixinitsvc); walked on from there.
+        if crate::ixinitsvc::holds(node, node.params, name) {
+            continue;
+        }
         loop {
             if node.home_mode == "shared" {
                 crate::shares::prepare_backfill(node, node.params, name, 500)?;

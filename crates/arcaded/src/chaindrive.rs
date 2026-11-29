@@ -349,8 +349,10 @@ pub fn start(node: &Arc<Node>, key: &str, id: &str) -> Result<Value, String> {
         run.paused.store(true, Ordering::Relaxed);
         run.stop.store(true, Ordering::Relaxed);
         crate::addrsvc::stop(c);
+        crate::ixinitsvc::stop(c);
         let took = crate::chains::wait_stopped(c);
-        while crate::addrsvc::building(c) {
+        // (The ord build's stream is left where the chain was: it reads the blocks again.)
+        while crate::addrsvc::building(c) || crate::ixinitsvc::building(c) {
             std::thread::sleep(Duration::from_millis(200));
         }
         set_phase(key, "copying");

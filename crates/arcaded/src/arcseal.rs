@@ -40,8 +40,15 @@ pub struct Replica {
     pub dir: PathBuf,
 }
 
-/// What a sealing run is doing: (segment id hex, leaves done, leaves in all).
-static SEALING: Mutex<Option<(String, u64, u64)>> = Mutex::new(None);
+/// What a sealing run is doing: (what, done, in all, which heights). `what` is the segment id hex (arc.seal) or a
+/// text such as "pep blocks 0..=999" (the automatic sealer); which heights it is on, when known, so a status can
+/// match it to a listed segment whatever the text says.
+static SEALING: Mutex<Option<Busy>> = Mutex::new(None);
+
+/// The heights a sealing run is on: (chain key, family, first, last).
+pub type SealAt = (String, u8, u64, u64);
+/// A sealing run: (what, done, in all, which heights).
+pub type Busy = (String, u64, u64, Option<SealAt>);
 
 /// Positioned read/write. Linux uses the kernel's `pread`/`pwrite`. Windows has the same
 /// operations under different names (`seek_read` / `seek_write`).
@@ -141,10 +148,20 @@ fn replicas_on_disk(node: &Node, net: &Net) -> Vec<Replica> {
 }
 
 pub fn set_sealing(v: Option<(String, u64, u64)>) {
-    *SEALING.lock().unwrap() = v;
+    *SEALING.lock().unwrap() = v.map(|(w, d, o)| (w, d, o, None));
+}
+
+/// A sealing run, with the heights it is on.
+pub fn set_sealing_at(what: String, done: u64, of: u64, at: SealAt) {
+    *SEALING.lock().unwrap() = Some((what, done, of, Some(at)));
 }
 
 pub fn sealing() -> Option<(String, u64, u64)> {
+    SEALING.lock().unwrap().clone().map(|(w, d, o, _)| (w, d, o))
+}
+
+/// A sealing run and the heights it is on (None while not known yet).
+pub fn sealing_at() -> Option<Busy> {
     SEALING.lock().unwrap().clone()
 }
 
@@ -161,7 +178,7 @@ pub fn seal(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, 
         if s.is_some() {
             return Err("another segment is being sealed".into());
         }
-        *s = Some((hex::encode(segment), 0, bytes.div_ceil(DATA_LEAF as u64)));
+        *s = Some((hex::encode(segment), 0, bytes.div_ceil(DATA_LEAF as u64), Some((p.key.to_string(), family, first, last))));
     }
     let r = seal_into(node, p, family, &dir, segment, first, last, bytes, root);
     *SEALING.lock().unwrap() = None;
@@ -549,6 +566,39 @@ fn read_open(net: &Net, dir: &std::path::Path) -> Option<Open> {
     Some(Open { mask: arcade_arc::block::slot(net, &chain, family, first), chain, family, first, through: v["through"].as_u64(), bytes: v["bytes"].as_u64()?, dir: dir.to_path_buf() })
 }
 
+/// chains.remove: a coin's sealed replicas and open segments go with the rest of its data, on every network (they
+/// stop answering audits, so the registry removes them the usual way, as fogkeep::release_sealed). Without this a coin
+/// removed and installed again found its old seals and never sealed those heights again (2026-11-28). How many went.
+pub fn remove_chain(node: &Node, chain: &str) -> usize {
+    let n = remove_chain_at(&node.home.join("arc"), chain);
+    if n > 0 {
+        forget_cache();
+    }
+    n
+}
+
+/// [`remove_chain`] under `<home>/arc`: each folder of sealed/ and open/ whose replica.json or open.json names `chain`.
+fn remove_chain_at(arc_root: &Path, chain: &str) -> usize {
+    let names = |dir: &Path| {
+        ["replica.json", "open.json"].iter().any(|f| {
+            std::fs::read(dir.join(f)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["chain"] == chain)
+        })
+    };
+    let Ok(nets) = std::fs::read_dir(arc_root) else { return 0 };
+    let mut n = 0;
+    for net in nets.flatten() {
+        for sub in ["sealed", "open"] {
+            let Ok(rd) = std::fs::read_dir(net.path().join(sub)) else { continue };
+            for dir in rd.flatten().map(|e| e.path()) {
+                if names(&dir) && std::fs::remove_dir_all(&dir).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
 /// Every open segment here.
 pub fn opens(node: &Node, net: &Net) -> Vec<Open> {
     let base = node.home.join("arc").join(net.key).join("open");
@@ -780,6 +830,28 @@ pub(crate) fn sealed_unit(node: &Node, net: &Net, chain: &str, family: u8, h: u6
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remove_chain_takes_only_that_coins_seals() {
+        let root = std::env::temp_dir().join(format!("arcseal-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |sub: &str, name: &str, file: &str, chain: &str| {
+            let d = root.join("arctest").join(sub).join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), format!("{{\"chain\": \"{chain}\"}}")).unwrap();
+        };
+        mk("sealed", "aa", "replica.json", "pep");
+        mk("sealed", "bb", "replica.json", "doge");
+        mk("open", "pep-0", "open.json", "pep");
+        mk("open", "pep-3", "replica.json", "pep");
+        mk("open", "doge-0", "open.json", "doge");
+        std::fs::create_dir_all(root.join("arctest/open/pep-9")).unwrap();
+        assert_eq!(remove_chain_at(&root, "pep"), 3);
+        let left = |sub: &str| { let mut v: Vec<String> = std::fs::read_dir(root.join("arctest").join(sub)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
+        assert_eq!(left("sealed"), ["bb"]);
+        assert_eq!(left("open"), ["doge-0", "pep-9"], "a folder naming no chain is never deleted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     /// A block reads back from a sealed segment through its table row, unsealing only its leaves.

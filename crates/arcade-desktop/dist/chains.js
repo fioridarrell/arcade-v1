@@ -432,8 +432,10 @@
     const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = !!e.on && paid; cb.disabled = !full || !paid;
     sw.append(cb, Object.assign(document.createElement("span"), { className: "knob" }));
     cb.onchange = async () => {
+      // Installs, index builds and sealing take turns (arcsvc::SEAL_NOTICE): say so before sealing is switched on.
+      if (cb.checked && !confirm(`Switch Earn ARCADE on for ${st.name}?\n\nInstall every coin and index you want first. Sealing reads the whole database hard, so installs, index builds and sealing take turns: sealing waits until every install and index build here is done, and anything you install later pauses sealing (the segment being sealed finishes first, which can take a few minutes).`)) { cb.checked = false; return; }
       cb.disabled = true;
-      try { await api("arc.earn", { chain: st.key, on: cb.checked }); msg(cb.checked ? `Earn ARCADE is on for ${st.name}: sealing starts at block 0.` : `Earn ARCADE is off for ${st.name}.`); }
+      try { await api("arc.earn", { chain: st.key, on: cb.checked }); msg(cb.checked ? `Earn ARCADE is on for ${st.name}: sealing starts at block 0 once every install and index build here is done.` : `Earn ARCADE is off for ${st.name}.`); }
       catch (err) { cb.checked = !cb.checked; msg(err.message, true); }
       cb.disabled = !full || !paid; earnBox(st);
     };
@@ -446,27 +448,47 @@
     }).catch(() => {});
     const line = document.createElement("div"); line.className = "earn-line";
     const bar = document.createElement("div"); bar.className = "bar"; const fill = document.createElement("i"); bar.append(fill);
-    let pct = 0;
+    let pct = 0, famRows = [];
     if (!paid) line.textContent = `Not paid on this network: the ARCADE chain doesn't list ${st.name}, so its data earns nothing.`;
     else if (!full) line.textContent = `Needs ${st.name} kept in full: its whole database is sealed.`;
     else if (!e.on) line.textContent = `Seal ${st.name}'s whole database (one sealed copy, read by unsealing) and earn ARCADE for holding it.`;
+    // On (the default for a coin kept in full), but no ARCADE chain runs here: nothing can be sealed or measured yet
+    // (2026-11-28: a new arcade read "on" with no numbers at all).
+    else if (e.running === false) line.textContent = `Earn ARCADE is on for ${st.name}, but the ARCADE chain isn't running on this arcade, so nothing is sealed yet. Install the ARCADE chain in Chains & Coins: sealing starts once it runs and every install and index build here is done.`;
     else {
-      // The blocks and every index together: one percent, one bar.
+      // The blocks and every index together: one bar, each family weighed by its size (an empty ledger counts for
+      // nothing; 2026-11-28 the height-weighed bar read 86% with the blocks and the ord index a third done). An older
+      // arcade without sizes: by heights, as before.
       const ix = e.indexes || [];
-      const done = e.sealed_to + ix.reduce((a, i) => a + i.sealed_to, 0), all = e.of + ix.reduce((a, i) => a + i.of, 0);
+      const fams = [{ name: "blocks", sealed_to: e.sealed_to, of: e.of, bytes_sealed: e.bytes_sealed, bytes: e.bytes }, ...ix];
+      const sized = fams.every((f) => f.bytes != null) && fams.some((f) => f.bytes > 0);
+      const done = sized ? fams.reduce((a, f) => a + f.bytes_sealed, 0) : fams.reduce((a, f) => a + f.sealed_to, 0);
+      const all = sized ? fams.reduce((a, f) => a + f.bytes, 0) : fams.reduce((a, f) => a + f.of, 0);
       pct = all ? Math.min(100, (done * 100) / all) : 0;
       const share = e.total_weight ? ((e.weight * 100) / e.total_weight).toFixed(2) : "0";
-      const sealing = e.sealing ? ` · sealing a segment: ${Math.floor((e.sealing.done * 100) / Math.max(1, e.sealing.of))}%` : "";
-      const ixText = ix.map((i) => ` · ${i.name} to ${fmtN(i.sealed_to)}`).join("");
+      const now = e.sealing?.what ? ` · now sealing ${e.sealing.what.replace(new RegExp(`^${st.key} `), "")}` : "";
+      // Waiting its turn (an install or an index build here comes first): say what it waits for.
+      const waiting = e.state && e.state.code === "waiting_install" ? `Sealing waits its turn: ${e.state.why}. ` : "";
+      const left = sized && pct < 100 ? sealEta(st.key, done, all) : "";
       line.textContent = e.note ? e.note
-        : `Sealed to block ${fmtN(e.sealed_to)} of ${fmtN(e.of)}${ixText} · ${pct.toFixed(1)}%${sealing} · earning with ${mib(e.weight)} (${share}% of all weight)`;
+        : `${waiting}${pct >= 100 ? "All sealed" : "Sealing"} · ${pct.toFixed(1)}%${sized ? ` · ${mib(done)} of ${mib(all)}` : ""}${left}${now} · earning with ${mib(e.weight)} (${share}% of all weight)`;
+      // One small bar a family with anything in it, like the install's stages.
+      famRows = fams.filter((f) => !sized || f.bytes > 0).map((f) => {
+        const fp = sized ? (f.bytes ? (f.bytes_sealed * 100) / f.bytes : 100) : f.of ? (f.sealed_to * 100) / f.of : 0;
+        const r = document.createElement("div"); r.className = "earn-fam";
+        const t = document.createElement("div"); t.className = "earn-line small";
+        t.textContent = `${f.name} · ${fp >= 100 ? "sealed" : `${Math.min(100, fp).toFixed(1)}%`} · to block ${fmtN(f.sealed_to)} of ${fmtN(f.of)}${sized ? ` · ${mib(f.bytes)}` : ""}`;
+        const b = document.createElement("div"); b.className = "bar"; const i = document.createElement("i"); i.style.width = Math.min(100, fp) + "%"; b.append(i);
+        r.append(t, b);
+        return r;
+      });
     }
     fill.style.width = pct + "%";
     // Where pay stands, and what doesn't earn: one small line each.
     const notes = [];
     const unpaid = paid && full ? e.unpaid_indexes || [] : [];
     for (const u of unpaid) notes.push(`${u.index} index: ${u.why}.`);
-    if (e.on && full && paid) {
+    if (e.on && full && paid && e.running !== false) {
       for (const f of [{ name: "blocks", catalog: e.catalog }, ...(e.indexes || [])]) if (f.catalog?.note) notes.push(`${f.name}: ${f.catalog.note}.`);
       const reps = e.registration?.replicas || [];
       const next = reps.filter((r) => r.state === "next batch" || r.state === "challenge window");
@@ -482,7 +504,19 @@
         (p.next_payout ? ` · next payout block ${fmtN(p.next_payout)}` : "") + (p.why ? ` · ${p.why}` : ""));
     }
     const small = notes.map((t) => Object.assign(document.createElement("div"), { className: "earn-line small", textContent: t }));
-    box.replaceChildren(title, line, ...(e.on && full && paid ? [bar] : []), ...small);
+    box.replaceChildren(title, line, ...(e.on && full && paid && e.running !== false ? [bar, ...famRows] : []), ...small);
+  }
+
+  // Time left sealing a coin, from how fast its sealed bytes grew while this view was open (the last ~30 minutes of
+  // samples; nothing said until 5 minutes of them, or while nothing moved).
+  const sealSeen = {};
+  function sealEta(key, done, all) {
+    const now = Date.now(), seen = (sealSeen[key] = (sealSeen[key] || []).filter((x) => now - x[0] < 30 * 60e3 && x[1] <= done));
+    seen.push([now, done]);
+    const [t0, d0] = seen[0], secs = (now - t0) / 1000;
+    if (secs < 300 || done <= d0) return "";
+    const s = ((all - done) * secs) / (done - d0), h = Math.round(s / 3600);
+    return s < 3600 ? ` · about ${Math.max(1, Math.round(s / 60))} min left` : ` · about ${h < 48 ? `${h} h` : `${Math.floor(h / 24)} d ${h % 24} h`} left`;
   }
 
   // Your ARCADE earnings (arc.earning), on the ARCADE chain's panel: one light, as the trust dots (green: earning

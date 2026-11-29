@@ -1782,6 +1782,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
     {
         // The catalog from this arcade's side (crate::arcseg): a round a minute.
         let (n, s2) = (node.clone(), svc.clone());
+        crate::arcseg::reset_state();
         std::thread::Builder::new()
             .name("arc catalog".into())
             .spawn(move || loop {
@@ -1793,8 +1794,10 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
                     (st.chain.storage().clone(), st.chain.storage().weight(&me), st.chain.tip().height + 1)
                 };
                 let began = Instant::now();
-                crate::arcseg::round(&n, &s2.net, reg.catalog(), weight, next);
-                crate::arcseg::auto_seal(&n, &s2.net, reg.catalog(), next);
+                // Sealing first: it starts its own thread and doesn't need the measured cuts (seal_work), so a round
+                // with measuring left never holds it back (2026-11-27: installed at runtime, nothing sealed for 25+
+                // minutes while the first round measured).
+                crate::arcseg::catalog_round(&n, &s2.net, reg.catalog(), weight, next);
                 // The CPU level's share (crate::cpu): a weak machine rests in proportion to the round's work.
                 let pace = crate::cpu::rest_for(began.elapsed());
                 std::thread::sleep(Duration::from_secs(if crate::arcseg::busy() { 2 } else { 60 }).max(pace));
@@ -3392,7 +3395,7 @@ pub fn replicas(node: &Node) -> Result<Value, String> {
     let weight = reg.pay_weight(&me);
     drop(st);
     let sealing = crate::arcseal::sealing().map(|(id, done, of)| json!({"segment": id, "done": done, "of": of}));
-    Ok(json!({"replicas": list, "sealing": sealing, "weight": weight}))
+    Ok(json!({"replicas": list, "sealing": sealing, "weight": weight, "state": crate::arcseg::earn_state()}))
 }
 
 /// `arc.sealing {chain}`: the segments of a chain as this arcade holds them for the ARCADE
@@ -3404,7 +3407,7 @@ pub fn sealing(node: &Node, req: &Value) -> Result<Value, String> {
     let key = req["chain"].as_str().ok_or("give a chain")?;
     let me = node.identity.verifying_key().to_bytes();
     let replicas = crate::arcseal::replicas(node, &svc.net);
-    let busy = crate::arcseal::sealing();
+    let busy = crate::arcseal::sealing_at();
     let st = svc.st.lock().unwrap();
     let reg = st.chain.storage();
     let cat = reg.catalog();
@@ -3424,11 +3427,14 @@ pub fn sealing(node: &Node, req: &Value) -> Result<Value, String> {
         } else if replicas.iter().any(|r| r.segment == l.id) {
             v["state"] = json!("registering");
             v["commit_height"] = json!(reg.commit_of(&me).filter(|c| c.0.iter().any(|x| x.0 == l.id)).map(|c| c.1));
-        } else if let Some((sid, done, of)) = busy.as_ref().filter(|b| b.0 == hex::encode(l.id)) {
-            let _ = sid;
+        } else if let Some((_, done, of, at)) = busy.as_ref().filter(|b| sealing_row(b, key, arcade_arc::segment::FAMILY_BLOCKS, first, last, &hex::encode(l.id))) {
             v["state"] = json!("sealing");
             v["done"] = json!(done);
             v["of"] = json!(of);
+            // The heights the run is on (the automatic sealer goes a batch at a time).
+            if let Some((_, _, a, b)) = at {
+                v["sealing_at"] = json!([a, b]);
+            }
         } else {
             v["state"] = json!("queued");
         }
@@ -3440,7 +3446,15 @@ pub fn sealing(node: &Node, req: &Value) -> Result<Value, String> {
     rows.sort_by_key(|v| v["first"].as_u64());
     let total: u64 = reg.all_replicas().iter().map(|r| r.3).sum::<u64>() + crate::arcsvc::genesis_total();
     Ok(json!({"on": true, "chain": key, "listed": listed, "kept": kept, "segment_bytes": cat.segment_bytes(), "segments": rows,
-              "weight": reg.pay_weight(&me), "draw_weight": reg.weight(&me), "total_weight": total, "note": update_needed().unwrap_or_else(crate::arcseg::seal_note), "height": st.chain.tip().height}))
+              "weight": reg.pay_weight(&me), "draw_weight": reg.weight(&me), "total_weight": total, "note": update_needed().unwrap_or_else(crate::arcseg::seal_note), "height": st.chain.tip().height,
+              "state": crate::arcseg::earn_state()}))
+}
+
+/// Whether the sealing under way (`busy`: what, done, of, heights) is on a listed segment of `key`: named by its id (an
+/// arc.seal run), or on the same chain and family within its heights (the automatic sealer, which labels a run with
+/// text such as "pep blocks 0..=999" and seals a batch at a time).
+fn sealing_row(busy: &crate::arcseal::Busy, key: &str, family: u8, first: u64, last: u64, id_hex: &str) -> bool {
+    busy.0 == id_hex || busy.3.as_ref().is_some_and(|(c, f, a, b)| c == key && *f == family && *a <= last && *b >= first)
 }
 
 /// `arc.earn {chain, on?}`: the coin's Earn ARCADE switch (docs/ARCADECHAIN.md §14.17) and where
@@ -3465,9 +3479,22 @@ pub fn earn(node: &Node, req: &Value) -> Result<Value, String> {
         }
         crate::arcseg::set_earn(node, key, on)?;
         let _ = node.app.event("chains", &format!("Earn ARCADE {} for {}", if on { "on" } else { "off" }, p.name));
+        if on {
+            let mut v = earn_view(node, p)?;
+            v["notice"] = json!(SEAL_NOTICE);
+            return Ok(v);
+        }
     }
     earn_view(node, p)
 }
+
+/// What switching Earn ARCADE on tells the operator (and an agent, in arc.earn's answer): installs, index builds and
+/// sealing take turns (SadFrog 2026-11-28: "sealing and indexing and running the other builds cannot happen at the
+/// same time- it needs to be sequentially").
+pub const SEAL_NOTICE: &str = "Install every coin and index you want first. Sealing reads the whole database hard, \
+so installs, index builds and sealing take turns: sealing waits until every install and index build here is done, \
+and an install or index started later pauses sealing (the segment being sealed finishes first, which can take a few \
+minutes).";
 
 /// Whether a coin's data can earn on the ARCADE network this arcade knows: one of its listed chains for the next block
 /// (params.rs `Net::listed_at`; adding one is a rules version, so it flips at that version's height). Before block 0
@@ -3541,7 +3568,7 @@ fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
     let (sealed, of) = crate::arcseg::earn_progress(node, &svc.net, p);
     let me = node.identity.verifying_key().to_bytes();
     let replicas = crate::arcseal::replicas(node, &svc.net);
-    let sealing = crate::arcseal::sealing().map(|(_, d, o)| json!({"done": d, "of": o}));
+    let sealing = crate::arcseal::sealing().map(|(w, d, o)| json!({"what": w, "done": d, "of": o}));
     let st = svc.st.lock().unwrap();
     let reg = st.chain.storage();
     let height = st.chain.tip().height;
@@ -3552,16 +3579,21 @@ fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
         .filter(|f| **f != arcade_arc::segment::FAMILY_BLOCKS)
         .map(|&f| {
             let (to, of) = crate::arcseg::family_progress(node, &svc.net, p, f);
-            json!({"family": f, "name": crate::arcseg::family_name(f), "sealed_to": to, "of": of, "catalog": crate::arcearn::listing(&svc.net, reg, key, f, height)})
+            let (bytes_sealed, bytes) = crate::arcseg::family_bytes(p, f, to);
+            json!({"family": f, "name": crate::arcseg::family_name(f), "sealed_to": to, "of": of, "bytes_sealed": bytes_sealed, "bytes": bytes,
+                   "catalog": crate::arcearn::listing(&svc.net, reg, key, f, height)})
         })
         .collect();
-    Ok(json!({"chain": key, "on": on, "paid": true, "running": true, "sealed_to": sealed, "of": of, "indexes": indexes, "unpaid_indexes": unpaid,
+    // By size too (the bar weighs each family by its bytes, the catalog's measure so far).
+    let (bytes_sealed, bytes) = crate::arcseg::family_bytes(p, arcade_arc::segment::FAMILY_BLOCKS, sealed);
+    Ok(json!({"chain": key, "on": on, "paid": true, "running": true, "sealed_to": sealed, "of": of, "bytes_sealed": bytes_sealed, "bytes": bytes,
+              "indexes": indexes, "unpaid_indexes": unpaid,
               "catalog": crate::arcearn::listing(&svc.net, reg, key, arcade_arc::segment::FAMILY_BLOCKS, height),
               "sealing": sealing, "weight": weight, "total_weight": total, "pot": pot, "height": height,
               // This arcade's turn, next payout and why pay waits; its sealed replicas of this coin not registered yet.
               "pay": crate::arcearn::pay(&svc.net, reg, &me, height),
               "registration": crate::arcearn::unregistered(&svc.net, reg, &me, height, &replicas, Some(key)),
-              "note": update_needed().unwrap_or_else(crate::arcseg::seal_note)}))
+              "note": update_needed().unwrap_or_else(crate::arcseg::seal_note), "state": crate::arcseg::earn_state_for(crate::arcseg::earn_on(node, key), p.name)}))
 }
 
 /// The genesis holders' weight together.
@@ -3692,6 +3724,26 @@ mod tests {
         let e = "long texts and files go on the ARCADE chain as blobs, and those need ARCADE installed here (it is only borrowed): install it in Chains & Coins";
         assert_eq!(crate::api::error_code(e), "not_installed");
         assert!(crate::api::error_reply(e)["retry_after_s"].is_null());
+    }
+
+    /// arc.sealing marks the listed segment the sealer is on as "sealing": by the heights the automatic sealer is on
+    /// (its label is text), or by the id an arc.seal run names.
+    #[test]
+    fn the_segment_being_sealed_shows_sealing() {
+        let blocks = arcade_arc::segment::FAMILY_BLOCKS;
+        let id = hex::encode([7u8; 32]);
+        let auto = ("peptest blocks 1000..=1999".to_string(), 0, 1_000, Some(("peptest".to_string(), blocks, 1_000, 1_999)));
+        assert!(sealing_row(&auto, "peptest", blocks, 0, 9_999, &id), "the segment holding the batch's heights");
+        assert!(!sealing_row(&auto, "peptest", blocks, 10_000, 19_999, &id), "not the next one");
+        assert!(!sealing_row(&auto, "pep", blocks, 0, 9_999, &id), "not another chain's");
+        assert!(!sealing_row(&auto, "peptest", 2, 0, 9_999, &id), "not another family's");
+        // A batch across two listed segments' border marks both.
+        let across = ("peptest blocks 9500..=10499".to_string(), 0, 1_000, Some(("peptest".to_string(), blocks, 9_500, 10_499)));
+        assert!(sealing_row(&across, "peptest", blocks, 0, 9_999, &id) && sealing_row(&across, "peptest", blocks, 10_000, 19_999, &id));
+        // An arc.seal run names the segment's id.
+        assert!(sealing_row(&(id.clone(), 3, 9, None), "peptest", blocks, 0, 9_999, &id));
+        // Before the run knows its heights (only "peptest blocks"): no row is guessed.
+        assert!(!sealing_row(&("peptest blocks".to_string(), 0, 0, None), "peptest", blocks, 0, 9_999, &id));
     }
 
     #[test]

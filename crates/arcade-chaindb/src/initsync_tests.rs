@@ -480,16 +480,16 @@ fn an_init_install_resumes_in_each_phase() {
         assert_eq!(db.init_phase(c).unwrap(), Some(Phase::Blocks));
         assert_eq!(db.init_fetch_blocks(p, &mut [&mut a as &mut dyn BlockSource], 5, &AtomicBool::new(false)).unwrap(), 20);
         db.set_init_phase(c, Phase::Build).unwrap();
-        // Build: stopped while deriving the coin set.
+        // Build: stopped while deriving the coin set (in the one pass over the blocks).
         let stop = AtomicBool::new(false);
         let e = db.init_build(p, 3, 2, usize::MAX, &tmp, &stop, &mut |s| {
-            if s.contains("coin set") {
+            if s.contains("coin set") || s.contains("block 20 of") {
                 stop.store(true, Ordering::Relaxed);
             }
         });
         assert!(e.is_err());
         assert_eq!(db.tip(c).unwrap().unwrap().height, 0, "the tip moves only at the end");
-        assert_eq!(db.init_built(c), vec!["main".to_string(), "txs".to_string()]);
+        assert_eq!(db.init_built(c), vec!["main".to_string()], "the tx index is written after the pass");
     }
     let db = open(d.path());
     assert_eq!(db.init_phase(c).unwrap(), Some(Phase::Build));
@@ -887,5 +887,340 @@ fn a_build_target_the_best_chain_left_is_given_up_and_its_join_undone() {
     }
     for h in 1..=13 {
         assert_eq!(db.hash_at(c, h).unwrap(), Some(fork[h as usize].hash()));
+    }
+}
+
+#[test]
+fn the_build_starts_with_the_newest_blocks_missing_and_ends_as_a_normal_sync() {
+    let blocks = chain(40);
+    let p = params(&blocks[0], |_| {});
+    let c = p.chain_no;
+    let d = tmpdir();
+    let r = reference(d.path(), p, &blocks);
+    let db = open(d.path());
+    let (mut a, mut b, mut x) = (Src::new(&blocks), Src::new(&blocks), Src::new(&blocks));
+    begin(&db, p, &mut a);
+    assert!(round(&db, p, &mut [("a", &mut a), ("b", &mut b), ("x", &mut x)]).done());
+    // Nothing stored: the build can't start; nor counted as stored.
+    let l = db.init_lacking(c).unwrap();
+    assert_eq!((l.tip, l.best, l.missing.len()), (0, 40, 40));
+    assert!(!l.ready(5));
+    assert_eq!(db.init_stored_count(c), Some((0, 40)));
+    // A range near the best header, read without the whole walk.
+    let want: Vec<Hash256> = blocks[30..=35].iter().map(|b| b.hash()).collect();
+    assert_eq!(db.init_missing_range(c, 30, 35).unwrap(), want);
+    assert_eq!(db.init_missing_range(c, 0, 2).unwrap(), vec![blocks[1].hash(), blocks[2].hash()]);
+    assert!(db.init_missing_range(c, 41, 50).unwrap().is_empty());
+    // Every block but the newest three stored (they came while the last round ran).
+    let some: Vec<Hash256> = blocks[1..=37].iter().map(|b| b.hash()).collect();
+    let raws: Vec<Vec<u8>> = blocks[1..=37].iter().map(|b| b.encode()).collect();
+    assert_eq!(db.init_store(p, &some, &raws).unwrap().stored, 37);
+    assert!(db.init_missing_range(c, 30, 35).unwrap().is_empty());
+    assert_eq!(db.init_stored_count(c), Some((37, 40)));
+    let l = db.init_lacking(c).unwrap();
+    assert_eq!(l.missing.iter().map(|m| m.0).collect::<Vec<_>>(), vec![38, 39, 40]);
+    assert_eq!(l.build_to(5), 35);
+    assert!(l.ready(5), "38..=40 are above the build's height 35");
+    assert!(!l.ready(2), "the build to 38 needs 38");
+    assert_eq!(l.upto(Some(38)), vec![blocks[38].hash()]);
+    // A gap lower down (within the tail) is not left to the normal sync: it would take a block
+    // number out of height order.
+    let gap = Lacking { tip: 0, best: 40, missing: vec![(37, blocks[37].hash()), (39, blocks[39].hash()), (40, blocks[40].hash())] };
+    assert!(!gap.ready(5));
+    assert!(Lacking { tip: 0, best: 3, missing: vec![(2, Hash256::ZERO), (3, Hash256::ZERO)] }.ready(5), "nothing to build: the normal sync's");
+    // Built to best - 5 with 38..=40 missing; the normal sync fetches them: the same chain, block
+    // numbers and all, as a block-by-block sync.
+    db.set_init_phase(c, Phase::Build).unwrap();
+    assert_eq!(build(&db, p, &d.path().join("tmp"), 5).height, 35);
+    finish_normally(&db, p, &mut a);
+    assert_eq!(db.tip(c).unwrap(), r.tip(c).unwrap());
+    same_as(&db, &r, "init install built with the newest blocks missing");
+}
+
+/// The one pass over the blocks (the default) and the steps one by one build the same: every
+/// table, the coin set and its totals, the blocks checked; with the coin set in memory, over its
+/// memory budget part way (the rest the older way) and on disk from the first block.
+#[test]
+fn the_one_pass_builds_what_the_steps_one_by_one_build() {
+    let blocks = chain(40);
+    let p = ruled(&blocks[0], |_, _| 1_000_000);
+    let c = p.chain_no;
+    let d = tempfile::tempdir().unwrap();
+    let r = reference(d.path(), p, &blocks);
+    for budget in [usize::MAX, 3000, 0] {
+        let mut got = Vec::new();
+        for one in [false, true] {
+            let dir = d.path().join(format!("{budget}-{one}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = open(&dir);
+            db.set_init_one_pass(one);
+            stored_all(&db, p, &blocks);
+            let built = build_with(&db, p, &dir.join("tmp"), 5, budget).unwrap();
+            assert_eq!((built.height, built.refetch), (35, 0));
+            assert_eq!(built.timing.iter().any(|l| l.starts_with("build pass:")), one, "{:?}", built.timing);
+            assert_eq!(built.on_disk, budget != usize::MAX, "budget {budget}: {:?}", built.timing);
+            assert!(!dir.join("tmp").exists(), "no scratch left");
+            got.push((built.txs, built.coins, built.rules_checked, counts(&built), [OUTPUTS, TXS, HEIGHT].map(|t| table(&db, t)), db.coin_totals(c).unwrap()));
+            finish_normally(&db, p, &mut Src::new(&blocks));
+            same_as(&db, &r, &format!("budget {budget}, one pass {one}"));
+        }
+        assert!(got[0] == got[1], "budget {budget}: the one pass differs ({:?} vs {:?})", (got[0].0, got[0].1, got[0].2, &got[0].3), (got[1].0, got[1].1, got[1].2, &got[1].3));
+        assert_eq!(got[1].2, 35, "every block checked once");
+    }
+}
+
+/// Stopped in the one pass: nothing is written, the rules checked so far are kept, and the next
+/// build checks the rest and ends as a normal sync.
+#[test]
+fn a_stopped_one_pass_keeps_the_rules_checked_and_resumes() {
+    let blocks = chain(40);
+    let p = ruled(&blocks[0], |_, _| 1_000_000);
+    let c = p.chain_no;
+    let d = tempfile::tempdir().unwrap();
+    let r = reference(d.path(), p, &blocks);
+    let tmp = d.path().join("tmp");
+    let db = open(d.path());
+    stored_all(&db, p, &blocks);
+    let stop = AtomicBool::new(false);
+    let e = db.init_build(p, 5, 2, usize::MAX, &tmp, &stop, &mut |s| {
+        if s.contains("block 25 of") {
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(e.unwrap_err().to_string().contains("stopped"));
+    assert_eq!(db.init_built(c), vec!["main".to_string()]);
+    assert!(table(&db, TXS).len() <= 2, "no tx index rows of the build yet");
+    assert!(table(&db, OUTPUTS).len() <= 1, "no coins written");
+    let at: u32 = db.state_text(c, INIT_RULES_TO).unwrap().map(|s| s.parse().unwrap()).unwrap_or(0);
+    assert!(at < 25, "rules checked to {at}");
+    let built = build(&db, p, &tmp, 5);
+    assert_eq!(built.height, 35);
+    assert_eq!(built.rules_checked, 35 - at as u64, "the rest checked once");
+    finish_normally(&db, p, &mut Src::new(&blocks));
+    same_as(&db, &r, "resumed one pass");
+}
+
+/// A block spending an output made later in it, with the rules on: the replay lacks the coin,
+/// so the block is checked the older way once the tx index is there; the build answers as the
+/// steps one by one do.
+#[test]
+fn a_block_whose_coin_the_one_pass_lacks_is_answered_as_the_steps_answer() {
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let b1 = mine(g.hash(), &[coinbase(1, None, false)], 1);
+    let earlier = spend(b1.txs[0].txid, false);
+    let later = spend(earlier.txid, false);
+    for in_order in [true, false] {
+        let txs = if in_order { vec![coinbase(2, None, false), earlier.clone(), later.clone()] } else { vec![coinbase(2, None, false), later.clone(), earlier.clone()] };
+        let b2 = mine(b1.hash(), &txs, 2);
+        let blocks = vec![g.clone(), b1.clone(), b2];
+        let p = ruled(&g, |_, _| 50 * 100_000_000);
+        let mut answers = Vec::new();
+        for one in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let db = open(d.path());
+            db.set_init_one_pass(one);
+            stored_all(&db, p, &blocks);
+            let a = match build_with(&db, p, &d.path().join("tmp"), 0, usize::MAX) {
+                Ok(b) => format!("built to {}, refetch {}, checked {}", b.height, b.refetch, b.rules_checked),
+                Err(e) => format!("{} {e}", matches!(e, arcade_store::StoreError::InvalidBlock { .. })),
+            };
+            answers.push((a, table(&db, OUTPUTS), db.tip(p.chain_no).unwrap().unwrap().height));
+        }
+        assert_eq!(answers[0], answers[1], "in order {in_order}");
+        if !in_order {
+            assert!(answers[1].0.contains("never made") || answers[1].0.contains("refetch 1"), "{}", answers[1].0);
+        }
+    }
+}
+
+/// A rules report's counts, comparable.
+type Counts = (u32, u32, u32, u64, u64, u64, u64, u64, u64, u64, Vec<(u32, String, String)>);
+
+fn counts(b: &Built) -> Option<Counts> {
+    b.rules.as_ref().map(|r| (r.from, r.to, r.done_to, r.checked, r.txs, r.inputs, r.no_body, r.no_coin, r.full_reward, r.broken_count, r.broken.clone()))
+}
+
+/// Past the coin set's memory budget, the sorted join (crate::initjoin) builds what the older
+/// way (a tx index lookup per input) builds: every table, the coin set and its totals, the
+/// rules report; over the budget part way and from the first block. Both end as a normal sync.
+#[test]
+fn the_join_builds_what_the_older_way_builds() {
+    let blocks = chain(60);
+    let p = ruled(&blocks[0], |_, _| 1_000_000);
+    let c = p.chain_no;
+    let d = tempfile::tempdir().unwrap();
+    let r = reference(d.path(), p, &blocks);
+    for budget in [0, 1500, 4000] {
+        let mut got = Vec::new();
+        for join in [false, true] {
+            let dir = d.path().join(format!("{budget}-{join}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = open(&dir);
+            db.set_init_join(join);
+            stored_all(&db, p, &blocks);
+            let built = build_with(&db, p, &dir.join("tmp"), 5, budget).unwrap();
+            assert_eq!((built.height, built.refetch, built.on_disk), (55, 0, true));
+            assert_eq!(built.timing.iter().any(|l| l.starts_with("build join:")), join, "{:?}", built.timing);
+            assert_eq!(built.timing.iter().any(|l| l.starts_with("build rules joined:")), join, "{:?}", built.timing);
+            assert!(!dir.join("tmp").exists(), "no scratch left");
+            got.push((built.txs, built.coins, built.rules_checked, counts(&built), [OUTPUTS, TXS, HEIGHT].map(|t| table(&db, t)), db.coin_totals(c).unwrap()));
+            finish_normally(&db, p, &mut Src::new(&blocks));
+            same_as(&db, &r, &format!("budget {budget}, join {join}"));
+        }
+        assert!(got[0] == got[1], "budget {budget}: the join differs ({:?} vs {:?})", (got[0].0, got[0].1, got[0].2, &got[0].3), (got[1].0, got[1].1, got[1].2, &got[1].3));
+        assert_eq!(got[1].2, 55, "every block checked once");
+        assert_eq!(got[1].3.as_ref().map(|x| (x.0, x.2, x.3)), Some((1, 55, 55)));
+    }
+}
+
+/// Stopped in the join (its merge, or its rules check): nothing is written, the rules checked
+/// so far are kept, and the next build checks the rest and ends as a normal sync.
+#[test]
+fn a_stopped_join_keeps_the_rules_checked_and_resumes() {
+    let blocks = chain(60);
+    let p = ruled(&blocks[0], |_, _| 1_000_000);
+    let c = p.chain_no;
+    let d = tempfile::tempdir().unwrap();
+    let r = reference(d.path(), p, &blocks);
+    for at in ["joining the spends", "with the joined coins: block 40 of"] {
+        let dir = d.path().join(at.replace([' ', ':'], "-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("tmp");
+        let db = open(&dir);
+        stored_all(&db, p, &blocks);
+        let stop = AtomicBool::new(false);
+        let e = db.init_build(p, 5, 2, 1500, &tmp, &stop, &mut |s| {
+            if s.contains(at) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(e.unwrap_err().to_string().contains("stopped"), "{at}");
+        assert_eq!(db.init_built(c), vec!["main".to_string(), "txs".to_string()], "{at}");
+        assert!(table(&db, OUTPUTS).len() <= 1, "no coins written ({at})");
+        let done: u32 = db.state_text(c, INIT_RULES_TO).unwrap().map(|s| s.parse().unwrap()).unwrap_or(0);
+        assert!(done > 0 && done < 40, "rules checked to {done} ({at})");
+        let built = build_with(&db, p, &tmp, 5, 1500).unwrap();
+        assert_eq!(built.height, 55);
+        assert_eq!(built.rules_checked, 55 - done as u64, "the rest checked once ({at})");
+        assert!(built.timing.iter().any(|l| l.starts_with("build join:")), "{:?}", built.timing);
+        finish_normally(&db, p, &mut Src::new(&blocks));
+        same_as(&db, &r, &format!("resumed join ({at})"));
+    }
+}
+
+/// A transaction spending `prev`:`vout` to one output of `value` (no witness).
+fn spend_to(prev: Hash256, vout: u32, value: u64) -> Tx {
+    let mut o = 2i32.to_le_bytes().to_vec();
+    write_varint(&mut o, 1);
+    o.extend_from_slice(&prev.0);
+    o.extend_from_slice(&vout.to_le_bytes());
+    write_varint(&mut o, 0);
+    o.extend_from_slice(&u32::MAX.to_le_bytes());
+    write_varint(&mut o, 1);
+    o.extend_from_slice(&value.to_le_bytes());
+    write_varint(&mut o, 2);
+    o.extend_from_slice(&[0x51, 0x52]);
+    o.extend_from_slice(&0u32.to_le_bytes());
+    Tx::parse(&o).unwrap()
+}
+
+/// Blocks on `g`: each a coinbase (tag = height + 100) and the given transactions.
+fn blocks_of(g: &Block, txs: Vec<Vec<Tx>>) -> Vec<Block> {
+    let mut out = vec![g.clone()];
+    for (i, t) in txs.into_iter().enumerate() {
+        let h = i as u32 + 1;
+        let mut all = vec![coinbase(h + 100, None, false)];
+        all.extend(t);
+        let prev = out.last().unwrap().hash();
+        out.push(mine(prev, &all, h));
+    }
+    out
+}
+
+/// What a build answers, comparable: the result or the error, the rules report, the coin set,
+/// the tip.
+type Answer = (String, Option<Counts>, Vec<(Vec<u8>, Vec<u8>)>, u32);
+
+fn answer(blocks: &[Block], p: &'static ChainParams, budget: usize, join: bool) -> Answer {
+    let d = tempfile::tempdir().unwrap();
+    let db = open(d.path());
+    db.set_init_join(join);
+    stored_all(&db, p, blocks);
+    let (a, rep) = match build_with(&db, p, &d.path().join("tmp"), 0, budget) {
+        Ok(b) => (format!("built to {}, refetch {}, checked {}, coins {}", b.height, b.refetch, b.rules_checked, b.coins), counts(&b)),
+        Err(e) => (format!("{} {e}", matches!(e, arcade_store::StoreError::InvalidBlock { .. })), None),
+    };
+    (a, rep, table(&db, OUTPUTS), db.tip(p.chain_no).unwrap().unwrap().height)
+}
+
+/// A broken chain past the budget: a spend of an output its block makes later, a coin spent
+/// twice, a spend of a transaction that never was. The join refuses each as the older way does
+/// (the same error, nothing written), with the rules on and off.
+#[test]
+fn the_join_refuses_a_broken_chain_as_the_older_way_does() {
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let cb1 = coinbase(101, None, false);
+    let earlier = spend_to(cb1.txid, 0, 40);
+    let later = spend_to(earlier.txid, 0, 30);
+    let cases: Vec<(&str, Vec<Vec<Tx>>)> = vec![
+        ("made later in its block", vec![vec![], vec![later.clone(), earlier.clone()], vec![]]),
+        ("spent twice", vec![vec![], vec![spend_to(cb1.txid, 0, 40)], vec![spend_to(cb1.txid, 0, 39)], vec![]]),
+        ("spent twice in one block", vec![vec![], vec![spend_to(cb1.txid, 0, 40), spend_to(cb1.txid, 0, 39)]]),
+        ("never made", vec![vec![], vec![spend_to(Hash256([9; 32]), 0, 40)], vec![]]),
+        ("a vout never made", vec![vec![], vec![spend_to(cb1.txid, 5, 40)]]),
+    ];
+    for (what, txs) in cases {
+        let blocks = blocks_of(&g, txs);
+        assert_eq!(blocks[1].txs[0].txid, cb1.txid);
+        for ruled_on in [false, true] {
+            let p = if ruled_on { ruled(&g, |_, _| 50 * 100_000_000) } else { params(&g, |_| {}) };
+            for budget in [0, 200] {
+                let old = answer(&blocks, p, budget, false);
+                let new = answer(&blocks, p, budget, true);
+                assert_eq!(old, new, "{what}, rules {ruled_on}, budget {budget}");
+                assert!(new.0.contains("never made"), "{what}: {}", new.0);
+                assert!(new.2.is_empty() && new.3 == 0, "{what}: nothing written");
+            }
+        }
+    }
+}
+
+/// A txid made twice (BIP30-style: two identical coinbases), the later copy spent afterwards:
+/// the join builds what the older way builds, the older copy staying in the coin set. A txid
+/// spent and then made again: the older way refuses it (its tx index lookup finds the later
+/// copy), the join builds it as the one pass in memory does.
+#[test]
+fn a_txid_made_twice_is_joined_as_documented() {
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let p = ruled(&g, |_, _| 50 * 100_000_000);
+    let twice = |txs_at: Vec<(u32, Vec<Tx>)>, n: u32| -> Vec<Block> {
+        let mut out = vec![g.clone()];
+        for h in 1..=n {
+            let mut all = vec![if h == 2 || h == 4 { coinbase(7, None, false) } else { coinbase(h + 100, None, false) }];
+            if let Some((_, t)) = txs_at.iter().find(|(x, _)| *x == h) {
+                all.extend(t.clone());
+            }
+            let prev = out.last().unwrap().hash();
+            out.push(mine(prev, &all, h));
+        }
+        out
+    };
+    let cb7 = coinbase(7, None, false).txid;
+    // Both copies made, the later one spent.
+    let blocks = twice(vec![(6, vec![spend_to(cb7, 0, 40)])], 8);
+    for budget in [0, 200] {
+        let old = answer(&blocks, p, budget, false);
+        let new = answer(&blocks, p, budget, true);
+        assert_eq!(old, new, "budget {budget}");
+        // Eight coinbase coins (both copies), one spent, one made: the older copy's coin stays.
+        assert_eq!(new.0, "built to 8, refetch 0, checked 8, coins 8", "budget {budget}");
+    }
+    // Made, spent, made again, spent again.
+    let blocks = twice(vec![(3, vec![spend_to(cb7, 0, 40)]), (6, vec![spend_to(cb7, 0, 39)])], 8);
+    let in_memory = answer(&blocks, p, usize::MAX, true);
+    assert!(in_memory.0.starts_with("built to 8"), "{}", in_memory.0);
+    for budget in [0, 200] {
+        assert_eq!(answer(&blocks, p, budget, true), in_memory, "budget {budget}");
+        assert_ne!(answer(&blocks, p, budget, false), in_memory, "the older way refuses it");
     }
 }

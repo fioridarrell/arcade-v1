@@ -33,6 +33,23 @@ Blocks come every 150 seconds: 24 an hour, 576 a day, 1,152 (one **audit period*
 | Each sealed replica: registered, missed audits, verdicts | `arc.replicas` |
 | The catalog: listed and waiting entries | `arc.catalog`; per chain `arc.sealing {chain}` |
 
+`state` (in `arc.earn`, `arc.sealing` and `arc.replicas`) says what sealing is doing now, as a stable `code`, a
+sentence (`why`) and `measuring` (the catalog round still has ranges to measure):
+
+| `code` | Meaning |
+|---|---|
+| `sealing` | a sealing run is under way; `why` names the chain, family and heights |
+| `waiting_install` | a chain is installing or catching up (`waiting_for` names it): no sealing or measuring starts, and a run under way stops at its next batch |
+| `waiting_space` | less than 2 GB free on the disk holding `arc/`: sealing waits |
+| `seal_failed` | the last run failed (`why` says why); the next round tries again |
+| `queued` | more is settled to seal; the next round's run (within a minute) goes on with it |
+| `measuring` | nothing to seal now; the catalog round is measuring ranges (2 s a round) before segments can be offered |
+| `starting` | the first catalog round hasn't run yet |
+| `idle` | caught up: nothing settled is left to seal or measure |
+
+In `arc.sealing`, a listed segment the sealer is on shows `state: "sealing"` (and `sealing_at`, the heights of the
+batch under way).
+
 `pay` (in `arc.status`, `arc.earn` and `explorer.earn`) holds:
 
 - `turn`: this arcade's block in each audit period (`registry::turn`, `H(owner) mod 1,152`); `next_turn`: the next

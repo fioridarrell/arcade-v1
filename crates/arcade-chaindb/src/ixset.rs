@@ -284,7 +284,7 @@ impl ChainDb {
         // other chains and kinds keep reading meanwhile). Two readers may both load; the
         // first one stored wins.
         // The chain's own layout (the tests convert with small ones: any one layout there).
-        let layout = arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == c).map(|p| crate::ixconv::Layout::for_chain(p)).filter(|_| !cfg!(test)).map(|l| (l.range, l.era_ranges));
+        let layout = arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == c).map(|p| crate::ixconv::Layout::for_chain(p)).filter(|_| !cfg!(any(test, feature = "testing"))).map(|l| (l.range, l.era_ranges));
         let set = Arc::new(KindSet::load(&self.index_dir(c), kind, c, be_u32(&m, 0), layout, |h| {
             let v = r.get(HEIGHT, &k_height(c, h))?;
             Ok(v.and_then(|v| v.get(..32).and_then(|x| x.try_into().ok())))

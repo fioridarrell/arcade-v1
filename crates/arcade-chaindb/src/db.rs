@@ -211,15 +211,15 @@ pub(crate) fn block_meta(b: &Block) -> Vec<u8> {
     v
 }
 
-struct Meta {
-    header80: [u8; 80],
+pub(crate) struct Meta {
+    pub(crate) header80: [u8; 80],
     auxpow: Vec<u8>,
     sig: Option<Vec<u8>>,
     extra: Vec<u8>,
     tx_count: u32,
 }
 
-fn parse_meta(v: &[u8]) -> Result<Meta> {
+pub(crate) fn parse_meta(v: &[u8]) -> Result<Meta> {
     let bad = || StoreError::Corrupt { table: BLOCK_META, why: "bad block meta" };
     let mut p = 80usize;
     let field = |p: &mut usize| -> Result<Vec<u8>> {
@@ -236,6 +236,30 @@ fn parse_meta(v: &[u8]) -> Result<Meta> {
     let extra = field(&mut p)?;
     let tx_count = u32::from_le_bytes(v.get(p..p + 4).ok_or_else(bad)?.try_into().unwrap());
     Ok(Meta { header80, auxpow, sig, extra, tx_count })
+}
+
+/// A stored block's raw bytes from its parts (block number `b`); None when its body is held by
+/// other arcades (Shared storage).
+pub(crate) fn raw_block_at<R: Rd>(r: &R, c: u16, b: u32) -> Result<Option<Vec<u8>>> {
+    let m = parse_meta(&r.get(BLOCK_META, &k_block(c, b))?.ok_or(StoreError::Corrupt {
+        table: BLOCK_META,
+        why: "header points at a missing block",
+    })?)?;
+    let mut o = m.header80.to_vec();
+    o.extend_from_slice(&m.auxpow);
+    arcade_chain::encode::write_varint(&mut o, m.tx_count as u64);
+    for (_, tx) in r.scan(BLOCK_TX, &k_block(c, b))? {
+        if is_pruned(&tx) {
+            return Ok(None);
+        }
+        o.extend_from_slice(&tx);
+    }
+    if let Some(s) = m.sig {
+        arcade_chain::encode::write_varint(&mut o, s.len() as u64);
+        o.extend_from_slice(&s);
+    }
+    o.extend_from_slice(&m.extra);
+    Ok(Some(o))
 }
 
 /// Read access shared by read and write transactions.
@@ -565,7 +589,7 @@ pub struct ChainDb {
     /// Per open file: held while a batch of blocks is connected, and by the stop's last flush.
     batches: std::sync::Mutex<std::collections::HashMap<usize, Arc<std::sync::Mutex<()>>>>,
     /// Indexers and the chains they run on.
-    indexers: std::sync::RwLock<Vec<(u16, Arc<dyn Indexer>)>>,
+    pub(crate) indexers: std::sync::RwLock<Vec<(u16, Arc<dyn Indexer>)>>,
     /// Coin caches of chains catching up (see CoinCache), each behind its own lock: the map's lock is held only to find
     /// one. (One lock for every chain's cache, held through a whole batch, let one slow chain stop all the others: the
     /// JB20B's Litecoin batches of minutes froze every chain, 2026-11-17.)
@@ -574,6 +598,17 @@ pub struct ChainDb {
     cache_bytes: std::sync::atomic::AtomicUsize,
     /// Address builds running now: per chain, each step's progress (addrbuild).
     pub(crate) addr_progress: std::sync::Mutex<std::collections::HashMap<u16, [crate::addrbuild::StepProgress; 6]>>,
+    /// Address builds from the first block join inputs to coins by sorted runs (crate::ixinit)
+    /// instead of a lookup per input: on unless ARCADE_ADDR_JOIN=0, or set_addr_join.
+    addr_join: std::sync::atomic::AtomicBool,
+    /// The init build reads the stored blocks once for the tx index, the rules check and the
+    /// coin set (crate::initpass) instead of once each: on unless ARCADE_INIT_ONE_PASS=0, or
+    /// set_init_one_pass.
+    init_one_pass: std::sync::atomic::AtomicBool,
+    /// Past the coin set's memory budget the init build joins spends to coins by sorted runs
+    /// (crate::initjoin) instead of a tx index lookup per input: on unless ARCADE_INIT_JOIN=0,
+    /// or set_init_join.
+    init_join: std::sync::atomic::AtomicBool,
     /// Where a pruned block's bytes are read back when this arcade holds them sealed (the ARCADE
     /// chain's sealed copies, arcaded's arcseal): (chain, block hash) -> raw block. One copy on
     /// disk: a sealed block's plain body is pruned and read through this.
@@ -584,6 +619,8 @@ pub struct ChainDb {
     recovered_at_start: std::sync::Mutex<std::collections::HashMap<u16, (u32, u32)>>,
     /// Open index files of chains that answer settled heights from them (ixset).
     pub(crate) ixsets: crate::ixset::Cache,
+    /// Bulk builds of protocol indexes (crate::ixbulk): where their scratch goes, what runs.
+    pub(crate) ixbulk: crate::ixbulk::Shared,
 }
 
 /// Reads a sealed block back: (chain number, block hash) -> its raw bytes.
@@ -591,7 +628,7 @@ pub type SealedReader = Arc<dyn Fn(u16, &Hash256) -> Option<Vec<u8>> + Send + Sy
 /// Reads a pruned index journal record (chain, family, height) from this arcade's sealed copy.
 pub type SealedJournalReader = Arc<dyn Fn(u16, u8, u32) -> Option<Vec<u8>> + Send + Sync>;
 
-fn ix_key(c: u16, name: &str) -> Vec<u8> {
+pub(crate) fn ix_key(c: u16, name: &str) -> Vec<u8> {
     k_state(c, &format!("ix:{name}"))
 }
 
@@ -711,10 +748,14 @@ impl ChainDb {
             caches: Default::default(),
             cache_bytes: std::sync::atomic::AtomicUsize::new(cache_budget()),
             addr_progress: Default::default(),
+            addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
+            init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
+            init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
             sealed: Default::default(),
             sealed_journal: Default::default(),
             recovered_at_start: Default::default(),
             ixsets: Default::default(),
+            ixbulk: Default::default(),
         };
         db.open_own_files()?;
         for c in 0..=255u16 {
@@ -740,10 +781,14 @@ impl ChainDb {
             caches: Default::default(),
             cache_bytes: std::sync::atomic::AtomicUsize::new(0),
             addr_progress: Default::default(),
+            addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
+            init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
+            init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
             sealed: Default::default(),
             sealed_journal: Default::default(),
             recovered_at_start: Default::default(),
             ixsets: Default::default(),
+            ixbulk: Default::default(),
         };
         db.open_own_files()?;
         db.load_runs()?;
@@ -803,10 +848,6 @@ impl ChainDb {
         }
         let name = chain_dir_name(c);
         let src = self.files.read().unwrap().get(&c).cloned().ok_or_else(|| other(format!("{name} has no file of its own to move")))?;
-        if self.has_index_files(c)? {
-            // The move copies the chain file only; the index files would stay behind.
-            return Err(other(format!("{name} answers from index files, which a move does not carry yet (docs/INDEXFILES.md)")));
-        }
         let home_dir = self.dir.join(&name);
         let from = self.own_dir(c);
         let target = to.map(Path::to_path_buf).unwrap_or_else(|| home_dir.clone());
@@ -853,6 +894,16 @@ impl ChainDb {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(other("the copy's tip differs from the chain's; nothing was moved"));
         }
+        // The chain's index files go with it (docs/INDEXFILES.md §10: a new install answers its
+        // settled history from them): copied before the switch, the old ones go with the old folder.
+        let index = from.join(crate::ixset::DIR);
+        if index.is_dir() {
+            if let Err(e) = copy_tree(&index, &staging.join(crate::ixset::DIR)) {
+                drop(new);
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(other(format!("the index files could not be copied ({e}); nothing was moved")));
+            }
+        }
         // Switch. The new place is written down first, so a stop at any point leaves a whole
         // copy where the place says. No folder holding an open file is renamed: Windows refuses
         // that ("Access is denied"), so the old folder is deleted only after the switch, and a
@@ -880,6 +931,8 @@ impl ChainDb {
             }
         }
         drop(src);
+        // Open index files are of the old folder: opened again where the chain is now.
+        self.forget_ix(c);
         // A reader still holding the old file keeps it until it closes (on Windows its folder
         // stays until then; nothing uses it, and a move home clears a home folder left so).
         let gone = from;
@@ -1084,6 +1137,37 @@ impl ChainDb {
         self.cache_bytes.store(mb << 20, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Address builds from the first block by sorted joins (true, the default) or by a lookup
+    /// per input (false: the older path, kept to compare and to fall back on).
+    pub fn set_addr_join(&self, on: bool) {
+        self.addr_join.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn addr_join_on(&self) -> bool {
+        self.addr_join.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The init build reads the stored blocks in one shared pass (true, the default) or once per
+    /// step (false: the older path, kept to compare and to fall back on).
+    pub fn set_init_one_pass(&self, on: bool) {
+        self.init_one_pass.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn init_one_pass_on(&self) -> bool {
+        self.init_one_pass.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Past the coin set's memory budget, the init build joins by sorted runs (true, the
+    /// default; with the one pass on) or looks each input up in the tx index (false: the older
+    /// path, kept to compare and to fall back on).
+    pub fn set_init_join(&self, on: bool) {
+        self.init_join.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn init_join_on(&self) -> bool {
+        self.init_join.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether a chain's coin cache is empty (everything is in the database).
     pub fn coins_settled(&self, c: u16) -> bool {
         // A cache busy right now (its chain connecting a batch) counts as not settled, without waiting for it.
@@ -1232,7 +1316,12 @@ impl ChainDb {
         self.remove_indexer(chain_no, name);
         let pre = k_chain(chain_no);
         let have = self.tables_in(chain_no)?;
-        self.store(chain_no).write(|w| {
+        // The ord index's files stop answering before its rows go (docs/INDEXFILES.md §9).
+        let ord = name == crate::ixord::INDEXER || crate::ixord::is_source(tables);
+        let n = self.store(chain_no).write(|w| {
+            if ord {
+                crate::ixord::ord_switched(w, chain_no)?;
+            }
             let mut n = 0;
             for t in tables.iter().filter(|t| have.contains(t.as_str())) {
                 if n >= max {
@@ -1247,7 +1336,11 @@ impl ChainDb {
                 w.del(STATE, &ix_key(chain_no, name))?;
             }
             Ok(n)
-        })
+        })?;
+        if ord {
+            self.forget_ix(chain_no);
+        }
+        Ok(n)
     }
 
     /// Delete a chain's rows in some tables, a batch at a time, without touching any
@@ -1255,7 +1348,13 @@ impl ChainDb {
     pub fn clear_rows_batch(&self, chain_no: u16, tables: &[String], max: usize) -> Result<usize> {
         let pre = k_chain(chain_no);
         let have = self.tables_in(chain_no)?;
-        self.store(chain_no).write(|w| {
+        // Clearing the ord index's tables (to remove it, or to put an index copy in their
+        // place): its files stop answering first (docs/INDEXFILES.md §9).
+        let ord = crate::ixord::is_source(tables);
+        let n = self.store(chain_no).write(|w| {
+            if ord {
+                crate::ixord::ord_switched(w, chain_no)?;
+            }
             let mut n = 0;
             for t in tables.iter().filter(|t| have.contains(t.as_str())) {
                 if n >= max {
@@ -1267,13 +1366,17 @@ impl ChainDb {
                 }
             }
             Ok(n)
-        })
+        })?;
+        if ord {
+            self.forget_ix(chain_no);
+        }
+        Ok(n)
     }
 
     /// The tables that exist in chain `c`'s file. Clearing a list of tables skips the ones a
     /// file never had: an index never added there (adding the tokens rider to a chain that
     /// had no tok.* tables stopped the ord rows' removal part way, Wojakcoin 2026-11-10).
-    fn tables_in(&self, c: u16) -> Result<std::collections::HashSet<String>> {
+    pub(crate) fn tables_in(&self, c: u16) -> Result<std::collections::HashSet<String>> {
         let s = self.store(c);
         Ok(s.addon_tables()?.into_iter().chain(s.schema().tables.iter().map(|t| t.name.to_string())).collect())
     }
@@ -1325,6 +1428,65 @@ impl ChainDb {
         })
     }
 
+    /// A stored block (its HEIGHT row `hv`) with every input's spent output, as the index walk
+    /// hands it to an indexer. Sealed blocks (Earn ARCADE) keep no plain body here: the sealed
+    /// copy answers for them, for the block itself and for a prevout's transaction; parsed
+    /// sealed blocks are kept in `sealed_blocks` (many inputs spend from the same earlier block).
+    pub(crate) fn walk_block<R: Rd>(&self, w: &R, params: &ChainParams, hv: &[u8], sealed_blocks: &mut std::collections::HashMap<u32, Vec<Tx>>) -> Result<(Block, Vec<Vec<Prevout>>)> {
+        let c = params.chain_no;
+        let b = be_u32(&hv, 32);
+        let raw = match block_raw_at(w, c, b) {
+            Ok(raw) => raw,
+            Err(e) => {
+                let hash = Hash256(hv[..32].try_into().map_err(other)?);
+                self.sealed_raw(c, &hash).ok_or(e)?
+            }
+        };
+        let blk = Block::parse_with(&raw, &params.format).map_err(other)?;
+        let mut prevouts = Vec::with_capacity(blk.txs.len());
+        for tx in &blk.txs {
+            let mut pv = Vec::new();
+            if !tx.is_coinbase() {
+                for i in &tx.inputs {
+                    let (pb, pp) = locate(w, params, &i.prevout.txid)?.ok_or_else(|| other("prevout tx not stored"))?;
+                    let praw = w.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.ok_or_else(|| other("prevout tx missing"))?;
+                    if is_pruned(&praw) {
+                        if !sealed_blocks.contains_key(&pb) {
+                            let txs = w.get(BLOCK_META, &k_block(c, pb))?
+                                .and_then(|m| parse_meta(&m).ok())
+                                .and_then(|m| self.sealed_raw(c, &Header::parse(&m.header80).hash()))
+                                .and_then(|raw| Block::parse_with(&raw, &params.format).ok())
+                                .map(|blk| blk.txs)
+                                .ok_or_else(|| other("an earlier block's body is held by other arcades (pruned here)"))?;
+                            sealed_blocks.insert(pb, txs);
+                        }
+                        let out = sealed_blocks[&pb].get(pp as usize).and_then(|t| t.outputs.get(i.prevout.vout as usize))
+                            .ok_or_else(|| other("bad prevout"))?;
+                        pv.push(Prevout { value: out.value, script: out.script_pubkey.clone() });
+                        continue;
+                    }
+                    // Only the spent output: the previous tx can be a large inscription,
+                    // and parsing (and hashing) all of it per input is the slow part.
+                    let (value, script) = Tx::output_at(&praw, &params.format, i.prevout.vout).map_err(other)?.ok_or_else(|| other("bad prevout"))?;
+                    pv.push(Prevout { value, script: script.to_vec() });
+                }
+            }
+            prevouts.push(pv);
+        }
+        Ok((blk, prevouts))
+    }
+
+    /// The value of one spent output, looked up as the index walk looks a prevout up.
+    pub(crate) fn walk_value<R: Rd>(&self, w: &R, params: &ChainParams, op: &OutPoint) -> Result<u64> {
+        let c = params.chain_no;
+        let (pb, pp) = locate(w, params, &op.txid)?.ok_or_else(|| other("prevout tx not stored"))?;
+        let praw = w.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.ok_or_else(|| other("prevout tx missing"))?;
+        if is_pruned(&praw) {
+            return Err(other("an earlier block's body is held by other arcades (pruned here)"));
+        }
+        Ok(Tx::output_at(&praw, &params.format, op.vout).map_err(other)?.ok_or_else(|| other("bad prevout"))?.0)
+    }
+
     /// Replay up to `max` stored blocks into a lagging indexer. Returns blocks processed
     /// (0 = caught up). Blocks inside the undo window get the index changes appended to
     /// their undo record, so a later reorg undoes them too.
@@ -1342,6 +1504,19 @@ impl ChainDb {
         let ix = self.indexers.read().unwrap().iter().find(|(ch, i)| *ch == c && i.name() == name).map(|(_, i)| i.clone())
             .ok_or_else(|| other(format!("no indexer {name}")))?;
         let Some(tip) = self.tip(c)? else { return Ok(0) };
+        // A bulk build is writing this index (crate::ixbulk): the walk goes on when it is done.
+        if self.ixbulk.is_active(c, name) {
+            return Ok(0);
+        }
+        // A direct build's rows are still in its run files (crate::ixdirect: its pass was cut
+        // short and will not go on): they go to the index files and the tables first.
+        if self.ord_direct_pending(c, name)? {
+            let r = self.ord_direct_finish(params, name, &STOPPING, &mut |_| {});
+            self.set_direct_progress(c, "ord", None);
+            if !r? {
+                return Ok(0);
+            }
+        }
         // Tx index rows still in the log: protocol indexes look txs up by id; wait for them.
         if self.store(c).read(|r| r.get(STATE, &k_state(c, crate::addrbuild::TXS_PENDING)))?.is_some() {
             return Ok(0);
@@ -1361,51 +1536,16 @@ impl ChainDb {
         let mut sealed_blocks: std::collections::HashMap<u32, Vec<Tx>> = std::collections::HashMap::new();
         self.wstore(c)?.write(|w| {
             let mut done = 0u32;
+            // Settled rows of the ord tables that only the index files hold (crate::ixdirect).
+            let below = self.ord_below(w, c)?;
             for h in start..=end {
                 if done > 0 && t0.elapsed() >= budget {
                     break;
                 }
                 let hv = w.get(HEIGHT, &k_height(c, h))?.ok_or(StoreError::Corrupt { table: HEIGHT, why: "gap" })?;
                 let b = be_u32(&hv, 32);
-                let raw = match block_raw_at(w, c, b) {
-                    Ok(raw) => raw,
-                    Err(e) => {
-                        let hash = Hash256(hv[..32].try_into().map_err(other)?);
-                        self.sealed_raw(c, &hash).ok_or(e)?
-                    }
-                };
-                let blk = Block::parse_with(&raw, &params.format).map_err(other)?;
-                let mut prevouts = Vec::with_capacity(blk.txs.len());
-                for tx in &blk.txs {
-                    let mut pv = Vec::new();
-                    if !tx.is_coinbase() {
-                        for i in &tx.inputs {
-                            let (pb, pp) = locate(w, params, &i.prevout.txid)?.ok_or_else(|| other("prevout tx not stored"))?;
-                            let praw = w.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.ok_or_else(|| other("prevout tx missing"))?;
-                            if is_pruned(&praw) {
-                                if !sealed_blocks.contains_key(&pb) {
-                                    let txs = w.get(BLOCK_META, &k_block(c, pb))?
-                                        .and_then(|m| parse_meta(&m).ok())
-                                        .and_then(|m| self.sealed_raw(c, &Header::parse(&m.header80).hash()))
-                                        .and_then(|raw| Block::parse_with(&raw, &params.format).ok())
-                                        .map(|blk| blk.txs)
-                                        .ok_or_else(|| other("an earlier block's body is held by other arcades (pruned here)"))?;
-                                    sealed_blocks.insert(pb, txs);
-                                }
-                                let out = sealed_blocks[&pb].get(pp as usize).and_then(|t| t.outputs.get(i.prevout.vout as usize))
-                                    .ok_or_else(|| other("bad prevout"))?;
-                                pv.push(Prevout { value: out.value, script: out.script_pubkey.clone() });
-                                continue;
-                            }
-                            // Only the spent output: the previous tx can be a large inscription,
-                            // and parsing (and hashing) all of it per input is the slow part.
-                            let (value, script) = Tx::output_at(&praw, &params.format, i.prevout.vout).map_err(other)?.ok_or_else(|| other("bad prevout"))?;
-                            pv.push(Prevout { value, script: script.to_vec() });
-                        }
-                    }
-                    prevouts.push(pv);
-                }
-                let l = Logged::new(w);
+                let (blk, prevouts) = self.walk_block(w, params, &hv, &mut sealed_blocks)?;
+                let l = Logged::new(w).with_below(below.as_ref().map(|b| b as &dyn undo::Below));
                 ix.connect(&BlockCtx { l: &l, params, block: &blk, height: h, prevouts: &prevouts })?;
                 for (family, tables) in ix.journals() {
                     crate::journal::write(&l, c, family, &tables, h, 0)?;
@@ -1527,7 +1667,7 @@ impl ChainDb {
     }
 
     /// A pruned block's bytes from this arcade's sealed copy, checked against its hash.
-    fn sealed_raw(&self, c: u16, hash: &Hash256) -> Option<Vec<u8>> {
+    pub(crate) fn sealed_raw(&self, c: u16, hash: &Hash256) -> Option<Vec<u8>> {
         let f = self.sealed.read().unwrap().clone()?;
         let raw = f(c, hash)?;
         let h80: [u8; 80] = raw.get(..80)?.try_into().ok()?;
@@ -1537,7 +1677,7 @@ impl ChainDb {
     }
 
     /// A pruned block's transaction `p`, from the sealed copy (block number `b`).
-    fn sealed_tx(&self, params: &ChainParams, b: u32, p: u32) -> Option<Tx> {
+    pub(crate) fn sealed_tx(&self, params: &ChainParams, b: u32, p: u32) -> Option<Tx> {
         let c = params.chain_no;
         let m = self.store(c).read(|r| r.get(BLOCK_META, &k_block(c, b))).ok()??;
         let h80: [u8; 80] = m.get(..80)?.try_into().ok()?;
@@ -1561,27 +1701,7 @@ impl ChainDb {
         if h.b == 0 {
             return Ok(None);
         }
-        self.store(c).read(|r| {
-            let m = parse_meta(&r.get(BLOCK_META, &k_block(c, h.b))?.ok_or(StoreError::Corrupt {
-                table: BLOCK_META,
-                why: "header points at a missing block",
-            })?)?;
-            let mut o = m.header80.to_vec();
-            o.extend_from_slice(&m.auxpow);
-            arcade_chain::encode::write_varint(&mut o, m.tx_count as u64);
-            for (_, tx) in r.scan_prefix(BLOCK_TX, &k_block(c, h.b))? {
-                if is_pruned(&tx) {
-                    return Ok(None); // body held by other arcades (Shared storage)
-                }
-                o.extend_from_slice(&tx);
-            }
-            if let Some(s) = m.sig {
-                arcade_chain::encode::write_varint(&mut o, s.len() as u64);
-                o.extend_from_slice(&s);
-            }
-            o.extend_from_slice(&m.extra);
-            Ok(Some(o))
-        })
+        self.store(c).read(|r| raw_block_at(r, c, h.b))
     }
 
     /// Headers after the first locator hash on our main chain, as a P2P `headers` payload
@@ -2329,9 +2449,17 @@ impl ChainDb {
     /// before the write, so a database bigger than memory faults pages in parallel instead of
     /// one at a time inside the single writer. Misses (coins made in the same batch) are fine.
     pub fn warm(&self, params: &ChainParams, blk: &Block, height: u32, addresses: bool) {
+        self.warm_txs(params, &blk.txs, height, addresses)
+    }
+
+    /// As warm, for some of one block's transactions (`height` is that block's): lets several
+    /// threads warm one block, so even a single new block at the tip keeps a slow disk's queue
+    /// full instead of faulting its pages one at a time (a spinning disk does ~2-3x the random
+    /// reads per second with 32 waiting than with 1).
+    pub fn warm_txs(&self, params: &ChainParams, txs: &[Tx], height: u32, addresses: bool) {
         let c = params.chain_no;
         let _ = self.store(c).read(|r| {
-            for tx in &blk.txs {
+            for tx in txs {
                 let t12 = tx.txid.t12();
                 let _ = r.scan(TXS, &k_txs(c, &t12));
                 let _ = crate::txruns::find(r, r.store_id(), c, &t12);
@@ -2413,6 +2541,9 @@ impl ChainDb {
             let cache = self.cache_of(c);
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             let cc = &mut *guard;
+            // Settled rows of the ord tables that only the index files hold (crate::ixdirect).
+            let below = if ixs.is_empty() { None } else { self.ord_below(w, c)? };
+            let below = below.as_ref().map(|b| b as &dyn undo::Below);
             if defer {
                 cc.log_txs = addr == Addr::Log;
             }
@@ -2422,9 +2553,15 @@ impl ChainDb {
                     flush_cache(w, c, cc, &t)?;
                 }
             }
-            for b in blocks {
+            for (i, b) in blocks.iter().enumerate() {
+                // Stopping: commit the blocks connected so far, not the whole batch. One block can take minutes on a
+                // spinning disk, and the stop's coin-cache flush waits for this commit (node 2's Bitcoin stops ran
+                // out of time on it three times, 2026-11-22); the rest are connected after the next start.
+                if i > 0 && STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let use_cache = defer && self.cache_bytes.load(std::sync::atomic::Ordering::Relaxed) > 0;
-                tip = Some(connect_one(w, params, b, tip, &ixs, check, addr, !defer, if use_cache { Some(&mut *cc) } else { None }, log_from)?);
+                tip = Some(connect_one(w, params, b, tip, &ixs, check, addr, !defer, if use_cache { Some(&mut *cc) } else { None }, log_from, below)?);
             }
             let t = tip.ok_or_else(|| other("nothing connected"))?;
             if !defer {
@@ -2582,6 +2719,7 @@ fn connect_one(
     undo: bool,
     mut cache: Option<&mut CoinCache>,
     log_from: Option<u32>,
+    below: Option<&dyn undo::Below>,
 ) -> Result<Tip> {
     let c = params.chain_no;
     let hash = blk.hash();
@@ -2631,7 +2769,7 @@ fn connect_one(
     tadd(3, t_store);
 
     // Index changes, undo-logged.
-    let l = Logged::new(w);
+    let l = Logged::new(w).with_below(below);
     // Deferred address rows: one log row each, keyed by height so they append.
     let seq = std::cell::Cell::new(0u32);
     let log = |tag: u8, key: &[u8], val: &[u8]| -> Result<()> {
@@ -2760,7 +2898,8 @@ fn connect_one(
             match addr {
                 Addr::Off => {}
                 Addr::Log => {
-                    log(crate::addrbuild::COIN, &k_by_script(c, &sid, b, p, vout), &v)?;
+                    // No address-coin row: the build makes those from the coins still unspent
+                    // when it runs (addrbuild::coin_runs); most coins logged here are spent by then.
                     log(crate::addrbuild::HIST, &k_hist(c, &sid, height, &t12), &crate::addrbuild::hist_val(out.value, 0))?;
                 }
                 Addr::Live => {
@@ -2851,6 +2990,21 @@ fn connect_one(
     }
     tadd(6, t_undo);
     Ok(new_tip)
+}
+
+/// Copy a folder and everything in it.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let dest = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &dest)?;
+        } else {
+            std::fs::copy(e.path(), &dest)?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_pooled(w: &WriteTxn, c: u16, tx: &Tx) -> Result<()> {

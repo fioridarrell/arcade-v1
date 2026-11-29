@@ -521,7 +521,12 @@ button.linkish { border: 0; background: none; padding: 0; font-size: 11px; color
 .earn-h img { width: 22px; height: 22px; }
 .earn-h .switch { margin-left: auto; }
 .earn-line { margin-top: 6px; font-size: 13px; opacity: .85; }
-.earn .bar { margin-top: 8px; }
+.earn .bar { margin-top: 8px; height: 10px; background: var(--line); border-radius: 99px; overflow: hidden; }
+.earn .bar > i { display: block; height: 100%; width: 0; background: #6a3fb0; transition: width .4s; }
+/* One small bar a family (blocks, coins, the ord index...), under the coin's whole bar. */
+.earn .earn-fam { margin-top: 6px; }
+.earn .earn-fam .earn-line { margin-top: 0; }
+.earn .earn-fam .bar { margin-top: 3px; height: 5px; }
 .earning { margin: 12px 0 4px; padding: 12px 14px; border: 1px solid #6a3fb0; border-radius: 12px; background: rgba(120,70,200,.08); }
 .earning .eword { margin-left: auto; font-size: 13px; color: var(--muted); }
 .edot { display: inline-block; width: 14px; height: 14px; border-radius: 50%; flex: none; border: 1px solid rgb(0 0 0 / .15); }

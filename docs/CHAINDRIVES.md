@@ -29,6 +29,7 @@ home chain stays on this arcade's drive for now.
 
 ```sh
 arcade chain drives                         # drives, free space, writable or not
+arcade chain probe /mnt/big                 # spins? random reads/s, MB/s (picks init or plain, INITSYNC.md)
 arcade chain add btc --mode full --drive /mnt/big
 arcade chain move btc /mnt/big              # or: arcade chain move btc home
 arcade chain status btc                     # place and move progress (also over /rpc)

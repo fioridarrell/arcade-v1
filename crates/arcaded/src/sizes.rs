@@ -246,5 +246,8 @@ pub fn for_chain(node: &Node, key: &str) -> Value {
 fn catching_up(node: &Node) -> bool {
     let mut chains: Vec<&'static arcade_chain::params::ChainParams> = vec![node.params];
     chains.extend(node.extra.lock().unwrap().values().map(|r| r.params));
-    chains.iter().any(|p| node.far_behind(p))
+    // An address build counts too: its merges write a table the size of the chain in key
+    // order and depend on the pages they touch staying in memory. A 2 TB Bitcoin walk during
+    // the tx index step cut it from ~250k rows/s to stalls.
+    chains.iter().any(|p| node.far_behind(p) || node.chain.addresses_pending(p.chain_no).unwrap_or(false))
 }

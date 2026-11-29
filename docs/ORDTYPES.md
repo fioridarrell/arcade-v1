@@ -16,7 +16,8 @@ The type filter (Images, SVG, Text, HTML, JSON, Audio, Video, 3D, Other) had no 
 | Key | Value | Meaning |
 |---|---|---|
 | `C \| g u8 \| seq u64` | number u64 | The g-th group's inscriptions, oldest first |
-| `C \| 0xFF` | 9 × u64 next seq per group, then top u64 | The counters. Also the mark that the table is built |
+| `C \| 0xFE \| seq u64` | number u64 | The collection list: json rows of type `application/vnd.arcade.collection+json`, under their json seq |
+| `C \| 0xFF` | 9 × u64 next seq per group, top u64, then `from` u64 | The counters. Also the mark that the table is built |
 
 - **Group order** is `image, svg, text, html, json, audio, video, model, other`.
   - It is stored on disk, so only add groups at the end.
@@ -25,6 +26,16 @@ The type filter (Images, SVG, Text, HTML, JSON, Audio, Video, 3D, Other) had no 
   - The totals are the counters, exact at once.
   - Reads skip any row whose number is at or above the chain's next number.
 - **Size:** about 27 bytes per inscription, about 5 GB for Dogecoin.
+
+## The collection list
+The collections index (`collreg`) wants the few inscriptions of the collection type among the json group's rows (millions on Pepecoin: PRC-20 mints).
+
+- Each such row is also written as `C | 0xFE | seq`, with the **same seq as its json row**: by the build, and by the ord index with each block (undo-logged, like the rows).
+- `collreg` keeps its position as a json seq. A page of json rows reads only the list's rows in it, then the page's last json row (where a row isn't deep enough, the last deep one by halving: numbers follow the blocks). So it ends each pass where reading every json row would, and its reorg checks are the same.
+- `from` in the counters: the list is kept for json seq `from` and up. A build sets 0.
+  - **Types built before the list** have no `from`. The next block sets it to the json group's count then (and drops any list rows an older version left), so the list is kept from there.
+  - Below `from`, `collreg` reads the json rows themselves, as before. An arcade that read that far already reads the list at once.
+  - A reorg of build-time blocks (`trim`) drops their list rows with their json rows, and lowers `from` to the json count if needed.
 
 ## Kept with each block
 - The ord indexer adds a row for each new inscription in the block's own commit. The rows are undo-logged, so a reorg undoes them with the block.

@@ -67,9 +67,12 @@ pub fn run(node: Arc<Node>) {
     // Leftovers from a build cut short by a restart, except the run files a build recorded
     // to go on from (docs/ADDRBUILD.md).
     let keep: std::collections::HashSet<std::path::PathBuf> = node.chain.addr_resume_files().into_iter().collect();
+    // A chain whose build cleared its log: its run files are the only copy of those rows.
+    let cleared: Vec<String> = node.chain.addr_log_cleared_chains().iter().map(|c| format!("addr-{c}-")).collect();
     if let Ok(rd) = std::fs::read_dir(&tmp) {
         for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with("addr-") && !keep.contains(&e.path()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("addr-") && !keep.contains(&e.path()) && !cleared.iter().any(|p| name.starts_with(p)) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -93,7 +96,10 @@ pub fn run(node: Arc<Node>) {
             }
             let stop = Arc::new(AtomicBool::new(false));
             svc().lock().unwrap().stops.insert(c, stop.clone());
-            let _ = node.app.event("chains", &format!("{}: building the address index", p.name));
+            // By drive, and with the ord build when it shares the read (crate::ixinitsvc).
+            let (join, why) = crate::ixinitsvc::pick_join(&node, p);
+            node.chain.set_addr_join(join);
+            let _ = node.app.event("chains", &format!("{}: building the address index ({why})", p.name));
             let started = std::time::Instant::now();
             let r = node.chain.build_addresses(p, &tmp, &stop, &mut |s| {
                 svc().lock().unwrap().notes.insert(c, s);

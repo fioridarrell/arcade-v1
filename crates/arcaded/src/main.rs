@@ -68,6 +68,7 @@ mod diskfree;
 mod chainsvc;
 mod chains;
 mod chaindrive;
+mod diskprobe;
 mod claims;
 mod resend;
 mod ownwait;
@@ -120,6 +121,8 @@ mod ordsafe;
 mod ordsend;
 mod peerbook;
 mod psync;
+mod initauto;
+mod ixinitsvc;
 mod initsync;
 mod realtime;
 mod refill;
@@ -263,6 +266,13 @@ fn tame_malloc() {}
 /// The most a stop spends writing the coin caches before it goes on without them.
 const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long a stop may take to write the coin caches: STOP_DEADLINE, or ARCADE_STOP_SECS (30 to 3600) where the service
+/// manager waits longer (node 2's Bitcoin on a spinning disk: systemd TimeoutStopSec=15min). Each chain's busy batch is
+/// waited for up to half of it (at least arcade_chaindb's STOP_BATCH_WAIT).
+fn stop_deadline() -> std::time::Duration {
+    std::env::var("ARCADE_STOP_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| (30..=3600).contains(s)).map(std::time::Duration::from_secs).unwrap_or(STOP_DEADLINE)
+}
+
 /// Set by SIGTERM / SIGINT (Linux), a console control event (Windows), the
 /// `arcaded.stop` file, or `service.stop` on the API socket (`arcade stop`). The "stop" thread flushes and exits.
 pub(crate) static STOP_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -370,10 +380,12 @@ fn stop_cleanly_on_signal(node: Arc<Node>) {
                 // stop signal does (the JB20B waited for hours on a stuck chain, 2026-11-17).
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 let n = node.clone();
+                let deadline = stop_deadline();
+                let batch_wait = (deadline / 2).max(arcade_chaindb::db::STOP_BATCH_WAIT);
                 let _ = std::thread::Builder::new().name("stop-flush".into()).spawn(move || {
-                    let _ = done_tx.send(n.chain.flush_all_for_stop());
+                    let _ = done_tx.send(n.chain.flush_all_for_stop_within(batch_wait));
                 });
-                match done_rx.recv_timeout(STOP_DEADLINE) {
+                match done_rx.recv_timeout(deadline) {
                     Ok(results) => {
                         for (c, r) in results {
                             match r {
@@ -386,7 +398,7 @@ fn stop_cleanly_on_signal(node: Arc<Node>) {
                     }
                     Err(_) => eprintln!(
                         "arcaded: stopped without finishing the coin caches after {}s (something holds the database): the next start winds back what wasn't written",
-                        STOP_DEADLINE.as_secs()
+                        deadline.as_secs()
                     ),
                 }
                 if RESTART_ASKED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -742,9 +754,16 @@ fn main() {
             *n.home_share_note.lock().unwrap() = note;
         }).unwrap();
     }
+    // New address and ord builds write their settled rows straight into index files
+    // (ARCADE_IX_DIRECT=0: into the tables, as before).
+    ixinitsvc::set_direct(&node);
     {
         let n = node.clone();
         std::thread::Builder::new().name("addresses".into()).spawn(move || addrsvc::run(n)).unwrap();
+    }
+    {
+        let n = node.clone();
+        std::thread::Builder::new().name("index init".into()).spawn(move || ixinitsvc::run(n)).unwrap();
     }
     {
         let n = node.clone();

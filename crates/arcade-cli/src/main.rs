@@ -25,8 +25,9 @@ const HELP: &str = "arcade — Arcade V1.0
   arcade events                  recent activity
   arcade mempool                 unconfirmed transactions and pending tag claims
   arcade chain list                         chains you can install, and their state (queued ones with their place)
-  arcade chain add <key> [--mode full|chain|light] [--with <index>,<index>,...] [--drive <mount>] [--init|--no-init] [--core <datadir>]
-                     init (headers first, blocks stored, then built in bulk) is the default where the chain allows it;
+  arcade chain add <key> [--mode full|chain|light] [--with <index>,<index>,...] [--drive <mount>] [--init|--no-init] [--core <datadir>] [--init --chunks <dir>: test only]
+                     init (headers first, blocks stored, then built in bulk) is the default where the chain allows it,
+                     except plain on a slow spinning disk for a large chain whose coin set won't fit in memory (chain probe);
                      --core: you already run this chain's Core here: its folder is read in place instead (stop that Core first)
                      every index is opt-in (--mode chain: addresses only; light: none):
                        addresses, ledger, profiles     any chain
@@ -40,6 +41,7 @@ const HELP: &str = "arcade — Arcade V1.0
   arcade chain queue                        chains waiting to be installed, next first
   arcade chain unqueue <key>                take a chain out of the install queue
   arcade chain drives                       drives a chain's file can go on (free space, whether the arcade can write there)
+  arcade chain probe [mount|home] [--fresh] a quick look at a drive (spins? random reads/s, MB/s): what picks init or plain for a new install
   arcade chain move <key> <mount|home>      move an installed chain's file to another drive (in the background)
   arcade chain status <key>                 staged progress (headers, blocks, coins, indexes)
   arcade chain offers                       which arcades on the mesh offer which chains
@@ -55,6 +57,7 @@ const HELP: &str = "arcade — Arcade V1.0
   arcade chain index copy cancel <key> ledger|ord                stop fetching it
   arcade chain pause|resume|remove <key>
   arcade chain index add|remove <key> <index>
+  arcade chain index init <key> ord                              build it in bulk from the stored blocks now (docs/INDEXINIT.md)
   arcade ledger [height]         ledger fingerprints vs. other arcades; a block's digest rows
   arcade profile <@tag|address>  a handle's address, balance, published profile and linked wallets
   arcade profile publish-addresses [--send]  list your own coin addresses on your @tag's profile
@@ -499,6 +502,10 @@ fn main() {
         ["chain", "queue"] => json!({"cmd": "chains.queue"}),
         ["chain", "unqueue", k] => json!({"cmd": "chains.unqueue", "key": k}),
         ["chain", "drives"] => json!({"cmd": "chains.drives"}),
+        ["chain", "probe"] => json!({"cmd": "chains.probe"}),
+        ["chain", "probe", "--fresh"] => json!({"cmd": "chains.probe", "fresh": true}),
+        ["chain", "probe", d] => json!({"cmd": "chains.probe", "drive": d}),
+        ["chain", "probe", d, "--fresh"] => json!({"cmd": "chains.probe", "drive": d, "fresh": true}),
         ["chain", "move", k, d] => json!({"cmd": "chains.move", "key": k, "drive": d}),
         ["chain", "copy", "status"] => json!({"cmd": "chains.copy_status"}),
         ["chain", "copy", "status", k] => json!({"cmd": "chains.copy_status", "key": k}),
@@ -534,6 +541,7 @@ fn main() {
         ["chain", "index", "copy", "start", k, ix] => json!({"cmd": "chains.index_copy_start", "key": k, "index": ix}),
         ["chain", "index", "copy", "start", k, ix, "--from", node] => json!({"cmd": "chains.index_copy_start", "key": k, "index": ix, "from": node}),
         ["chain", "index", "copy", "cancel", k, ix] => json!({"cmd": "chains.index_copy_cancel", "key": k, "index": ix}),
+        ["chain", "index", "init", k, ix] => json!({"cmd": "chains.index_init", "key": k, "index": ix}),
         ["chain", "index", "add", k, ix] => json!({"cmd": "chains.index_add", "key": k, "index": ix}),
         ["chain", "index", "remove", k, ix] => json!({"cmd": "chains.index_remove", "key": k, "index": ix}),
         ["chain", "add", k, rest @ ..] => {
@@ -542,6 +550,7 @@ fn main() {
             let mut drive = String::new();
             let mut init: Option<bool> = None;
             let mut core = String::new();
+            let mut chunks = String::new();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -551,6 +560,7 @@ fn main() {
                     "--init" => init = Some(true),
                     "--no-init" => init = Some(false),
                     "--core" if i + 1 < rest.len() => { core = rest[i + 1].to_string(); i += 1; }
+                    "--chunks" if i + 1 < rest.len() => { chunks = rest[i + 1].to_string(); i += 1; }
                     _ => {}
                 }
                 i += 1;
@@ -561,6 +571,9 @@ fn main() {
             }
             if !core.is_empty() {
                 v["core_dir"] = json!(core);
+            }
+            if !chunks.is_empty() {
+                v["chunks"] = json!(chunks);
             }
             v
         }

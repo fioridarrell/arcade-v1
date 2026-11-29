@@ -29,7 +29,7 @@ A chain added with Addresses on reads its stored blocks in step 1 instead (backf
 - **The CLI** (`arcade chain status <key>`) prints six lines.
 
 ## 2. Resuming step 1
-- **Recorded as it goes:** each run file step 1 writes is recorded in STATE `addr_runs` (file name, kind, rows) with the log key it got to, in the same write that notes progress. The files live in `<home>/tmp/addr-<chain>/` and are only deleted at the end of step 6.
+- **Recorded as it goes:** each run file step 1 writes is recorded in STATE `addr_runs` (file name, kind, rows) with the log key it got to, in the same write that notes progress. The files live in `<home>/tmp/addr-<chain>/` and are deleted once their kind is written (see "Disk" below).
 - **On restart:** with `addr_runs` present and its files there, step 1 goes on from the recorded log key with the files it has; if a file is missing, it starts over.
 - **Steps 2–5:** each writes its rows with `put` (doing it again changes nothing). A finished step is recorded in `addr_runs` too, so a restart skips the steps already done and redoes only the one it was in.
 
@@ -41,3 +41,12 @@ A chain added with Addresses on reads its stored blocks in step 1 instead (backf
 
 ## Size
 Small to medium: a progress struct and STATE records in addrbuild.rs, the stage rows in chains.rs, the bars in chains.js, and lines in the CLI.
+
+## Disk: the build on Bitcoin (2026-11-20)
+Measured on a Bitcoin catch-up (976k blocks): the log holds 15.4 G rows (1,048 GB), and with the steps above the build needed ~3.95 TB at its peak. Four changes, none to the tables, keys or schema:
+- **Address coins aren't logged.** The log had 3.6 G of them; step 4 kept only the ~0.17 G whose coin was still unspent. After step 1 the build reads the coin table instead (`coin_runs`: the unspent coins of the logged heights, several threads, recorded as it goes) and step 4 writes those, with the same "only while unspent" check. A build begun by an older version drops its logged coin runs (out of the record first) and makes them this way.
+- **Each kind's run files go when its table is written**, not after step 6: out of the record, the chain file synced, then deleted. The next table can use their space.
+- **Run files are fixed-size rows** (no length per row: history 55 B, spends 26, tx index 22, coins 47), with a row count and checksum at the end, synced to disk when written. The reader stops the build with an error on a short, damaged or unsorted file. Older files are still read.
+- **libmdbx splits a full page in the middle** (`MDBX_opt_prefer_waf_insteadof_balance = 0`, arcade-store), not at the new key: tables written in random key order use ~25% fewer pages. Pages already written stay as they are.
+
+Not in this change: deleting log rows as they are cut (the 1 TB log is still only deleted in step 6, so the tables still grow the file), and writing settled rows to tables nothing else inserts into (the other 2x on the address tables).

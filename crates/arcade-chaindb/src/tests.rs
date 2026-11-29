@@ -631,6 +631,110 @@ fn addresses_built_later_match_live() {
     assert_eq!(t[3], want[3], "coins stay");
 }
 
+/// A busy chain plus two blocks with the cases a join can get wrong: an OP_RETURN output, a
+/// spend of an output made earlier in the same block, one tx spending two outputs of one tx,
+/// and a coin never spent.
+fn join_chain(g: &Block) -> Vec<Block> {
+    let mut blocks = busy_chain(g, 40);
+    let cb = tx(&[], &[(7000, p2pkh(6)), (0, vec![0x6a, 1, 2]), (900, p2pkh(6))], 41);
+    let b41 = block(blocks.last().unwrap().hash(), vec![cb.clone()], 141);
+    let t1 = tx(&[(cb.txid, 0), (cb.txid, 2)], &[(5000, p2pkh(7)), (2900, p2pkh(8))], 0);
+    let t2 = tx(&[(t1.txid, 0)], &[(4999, p2pkh(9))], 1);
+    let cb42 = tx(&[], &[(1042, p2pkh(5))], 42);
+    let b42 = block(b41.hash(), vec![cb42, t1, t2], 142);
+    blocks.push(b41);
+    blocks.push(b42);
+    blocks
+}
+
+/// The address build from the stored blocks by sorted joins (crate::ixinit) writes exactly the
+/// tables the build that looks each input's coin up writes, and those of a live sync.
+#[test]
+fn address_join_build_matches_lookup_build() {
+    let live = fixture();
+    let blocks = join_chain(&live.g);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+    for join in [true, false] {
+        let f = fixture();
+        f.db.set_addresses_off(c).unwrap();
+        f.db.connect_blocks(f.p, &blocks).unwrap();
+        f.db.set_addresses_on(c).unwrap();
+        f.db.set_addr_join(join);
+        let tmp = f._dir.path().join("tmp");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut joined = false;
+        assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |s| joined |= s.contains("matching spends")).unwrap());
+        assert_eq!(joined, join, "the join ran only when on");
+        assert_eq!(address_tables(&f.db), want, "join {join}: built from stored blocks = live");
+        let left: Vec<_> = std::fs::read_dir(&tmp).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        assert!(left.is_empty(), "join {join}: no scratch left: {left:?}");
+    }
+}
+
+/// Stopped in any part of the join, the build leaves nothing behind and the next start builds
+/// the same tables.
+#[test]
+fn address_join_stopped_then_run_again() {
+    let live = fixture();
+    let blocks = join_chain(&live.g);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+    for stop_in in ["reading the stored blocks", "finding each spent coin", "matching spends"] {
+        let f = fixture();
+        f.db.set_addresses_off(c).unwrap();
+        f.db.connect_blocks(f.p, &blocks).unwrap();
+        f.db.set_addresses_on(c).unwrap();
+        let tmp = f._dir.path().join("tmp");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seen = false;
+        let r = f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+            if s.contains(stop_in) {
+                seen = true;
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(seen, "{stop_in}: reached");
+        assert!(!r.unwrap(), "{stop_in}: stopped");
+        let left: Vec<_> = std::fs::read_dir(&tmp).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        assert!(left.is_empty(), "{stop_in}: nothing left behind: {left:?}");
+        assert!(f.db.addresses_pending(c).unwrap(), "{stop_in}: still to build");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).unwrap());
+        assert_eq!(address_tables(&f.db), want, "{stop_in}: built again = live");
+    }
+}
+
+/// The tx index written by several readers (write_txs_for) is the one a live sync writes.
+#[test]
+fn tx_index_by_parallel_readers_matches_live() {
+    let live = fixture();
+    let blocks = join_chain(&live.g);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let c = live.p.chain_no;
+    let want = live.db.scan_all(TXS).unwrap();
+    let bs: Vec<u32> = (1..=blocks.len() as u32).map(|h| live.db.store(c).read(|r| r.get(HEIGHT, &k_height(c, h))).unwrap().map(|v| arcade_store::key::be_u32(&v, 32)).unwrap()).collect();
+    // Empty the tx index of every block but genesis, then write it again from the blocks.
+    let g = live.db.store(c).read(|r| r.get(HEIGHT, &k_height(c, 0))).unwrap().map(|v| arcade_store::key::be_u32(&v, 32)).unwrap();
+    live.db.store(c).write(|w| {
+        for (k, v) in w.scan_prefix(TXS, &k_chain(c))? {
+            if arcade_store::key::be_u32(&v, 0) != g {
+                w.del_dup(TXS, &k, &v)?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    assert!(live.db.scan_all(TXS).unwrap().len() < want.len());
+    let tmp = live._dir.path().join("txs");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let n = live.db.write_txs_for(live.p, &bs, &tmp, &stop, &mut |_| {}).unwrap();
+    assert_eq!(n as usize, want.len() - 1, "every block's rows but genesis");
+    assert_eq!(live.db.scan_all(TXS).unwrap(), want);
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none(), "run files deleted");
+}
+
 /// Every coin-related table.
 fn coin_tables(db: &ChainDb) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
     [OUTPUTS, TXS, BY_SCRIPT, HEIGHT, STATE]
@@ -983,6 +1087,201 @@ fn backfill_build_resumes_after_reading_the_blocks() {
         let mut got = address_tables(&f.db);
         got[3] = want[3].clone();
         assert_eq!(got, want, "{stop_in}: resumed backfill build = live");
+    }
+}
+
+/// Stop a logged build the second time `stop_in` reports; the run files it left.
+fn build_stopped_in(f: &Fixture, stop_in: &str) -> Vec<std::path::PathBuf> {
+    let tmp = f._dir.path().join("tmp");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut seen = 0;
+    let r = f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+        if s.contains(stop_in) {
+            seen += 1;
+            if seen == 2 {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    assert!(!r.unwrap(), "{stop_in}: stopped part way");
+    f.db.addr_resume_files()
+}
+
+/// A build begun by an older version (run files without a footer, address coins cut from the
+/// log) goes on with this one: the older files are read, the logged coin runs are dropped (the
+/// coin scan makes those rows from the coins still unspent), and the tables come out as live.
+#[test]
+fn address_build_goes_on_from_an_older_versions_files() {
+    let live = fixture();
+    let blocks = busy_chain(&live.g, 40);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+    let f = fixture();
+    f.db.connect_blocks_with(f.p, &blocks, true, true).unwrap();
+    crate::addrbuild::LEGACY_RUNS.with(|l| l.set(true));
+    let files = build_stopped_in(&f, "step 1 of 6");
+    crate::addrbuild::LEGACY_RUNS.with(|l| l.set(false));
+    assert!(!files.is_empty() && files.iter().all(|p| std::fs::read(p).unwrap()[..4] != *b"ARUN"), "older-format files");
+    // A logged coin run as older versions cut it: a real coin's row with a wrong value (were it
+    // merged, the table would differ from live).
+    let (k, v) = want[1][0].clone();
+    let mut bad = v.clone();
+    bad[0] ^= 0xff;
+    let mut rec = (k.len() as u16).to_be_bytes().to_vec();
+    rec.extend_from_slice(&k);
+    rec.extend_from_slice(&bad);
+    let mut raw = (rec.len() as u32).to_be_bytes().to_vec();
+    raw.extend_from_slice(&rec);
+    let old = f._dir.path().join("tmp").join(format!("addr-{c}-log-B-9999.run"));
+    std::fs::write(&old, raw).unwrap();
+    let sk = k_state(c, crate::addrbuild::RUNS_STATE);
+    let mut val = f.db.store(c).read(|r| r.get(STATE, &sk)).unwrap().unwrap();
+    val.extend_from_slice(format!("file B {}\n", old.display()).as_bytes());
+    f.db.wstore(c).unwrap().write(|w| w.put(STATE, &sk, &val)).unwrap();
+    // Goes on: the older files are read, the logged coin run is dropped.
+    let tmp = f._dir.path().join("tmp");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (mut resumed, mut dropped) = (false, false);
+    assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+        resumed |= s.contains("going on where the last build stopped");
+        dropped |= s.contains("logged address-coin run files dropped");
+    }).unwrap());
+    assert!(resumed && dropped && !old.exists(), "resumed, logged coin run dropped");
+    assert!(files.iter().all(|p| !p.exists()), "run files deleted");
+    let mut got = address_tables(&f.db);
+    got[3] = want[3].clone();
+    assert_eq!(got, want, "older files, then this version = live");
+}
+
+/// Each kind's run files go once its table is written (out of the record first): stopped in
+/// step 3, the history runs are gone, the rest are kept, and the build goes on to the same tables.
+#[test]
+fn address_build_deletes_each_kinds_runs_when_written() {
+    let live = fixture();
+    let blocks = busy_chain(&live.g, 40);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+    let f = fixture();
+    f.db.connect_blocks_with(f.p, &blocks, true, true).unwrap();
+    let tmp = f._dir.path().join("tmp");
+    let files = build_stopped_in(&f, "step 3 of 6");
+    let on_disk: Vec<String> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(!on_disk.iter().any(|n| n.contains("-H-")), "history runs deleted after step 2: {on_disk:?}");
+    assert!(!files.iter().any(|p| p.to_string_lossy().contains("-H-")), "and not in the record");
+    assert!(files.iter().any(|p| p.to_string_lossy().contains("-S-")) && files.iter().all(|p| p.exists()), "the rest kept");
+    assert!(files.iter().all(|p| std::fs::read(p).unwrap()[..4] == *b"ARUN"), "fixed-size run files");
+    assert!(on_disk.iter().any(|n| n.contains(&format!("addr-{c}-coins-B-"))), "address coins from the coin scan");
+    assert!(!on_disk.iter().any(|n| n.contains(&format!("addr-{c}-log-B-"))), "none cut from the log");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).unwrap());
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "every run file gone at the end");
+    let mut got = address_tables(&f.db);
+    got[3] = want[3].clone();
+    assert_eq!(got, want, "= live");
+}
+
+/// After step 1 and the tx index, the log is cleared (its rows live in the run files) and the
+/// tx rows no longer hold index walks. A run file lost after that stops the build with an error,
+/// never a start over from the empty log; turning Addresses off and on rebuilds from the blocks.
+#[test]
+fn address_build_clears_the_log_early_and_never_starts_over_without_it() {
+    let live = fixture();
+    let blocks = busy_chain(&live.g, 40);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+    let f = fixture();
+    f.db.connect_blocks_with(f.p, &blocks, true, true).unwrap();
+    let files = build_stopped_in(&f, "step 2 of 6");
+    let marker = k_state(c, crate::addrbuild::LOG_CLEARED);
+    assert!(f.db.store(c).read(|r| r.get(STATE, &marker)).unwrap().is_some(), "log cleared, recorded");
+    assert!(f.db.store(c).read(|r| r.scan_prefix(ADDR_LOG, b"")).unwrap().is_empty(), "log empty");
+    assert!(!f.db.txs_pending(c).unwrap(), "tx rows written first: walks no longer wait");
+    assert!(f.db.addresses_pending(c).unwrap());
+    // A run file goes missing: an error, nothing deleted, still pending.
+    let lost = files.iter().find(|p| p.to_string_lossy().contains("-S-")).unwrap().clone();
+    std::fs::remove_file(&lost).unwrap();
+    let tmp = f._dir.path().join("tmp");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let e = f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).expect_err("no start over").to_string();
+    assert!(e.contains("off and on") && e.contains("missing"), "{e}");
+    assert!(files.iter().filter(|p| **p != lost).all(|p| p.exists()), "the other run files kept");
+    assert!(f.db.addresses_pending(c).unwrap(), "still pending");
+    // Off and on: built from the stored blocks, = live.
+    f.db.set_addresses_off(c).unwrap();
+    while f.db.clear_address_rows_batch(c, 1000).unwrap() > 0 {}
+    assert!(f.db.store(c).read(|r| r.get(STATE, &marker)).unwrap().is_none(), "marker gone with the index");
+    f.db.set_addresses_on(c).unwrap();
+    build(&f);
+    let mut got = address_tables(&f.db);
+    got[3] = want[3].clone();
+    assert_eq!(got, want, "rebuilt from the blocks = live");
+
+    // Straight through: marker gone at the end, tables = live.
+    let f = fixture();
+    f.db.connect_blocks_with(f.p, &blocks, true, true).unwrap();
+    build(&f);
+    assert!(f.db.store(c).read(|r| r.get(STATE, &marker)).unwrap().is_none(), "marker cleared when done");
+    let mut got = address_tables(&f.db);
+    got[3] = want[3].clone();
+    assert_eq!(got, want, "= live");
+}
+
+/// The log is kept when the run files don't hold the rows step 1 recorded.
+#[test]
+fn address_build_keeps_the_log_when_run_counts_differ() {
+    let live = fixture();
+    let blocks = busy_chain(&live.g, 40);
+    let c = live.p.chain_no;
+    let f = fixture();
+    f.db.connect_blocks_with(f.p, &blocks, true, true).unwrap();
+    build_stopped_in(&f, "step 1 of 6");
+    let sk = k_state(c, crate::addrbuild::RUNS_STATE);
+    let val = String::from_utf8(f.db.store(c).read(|r| r.get(STATE, &sk)).unwrap().unwrap()).unwrap();
+    let val: String = val.lines().map(|l| if let Some(n) = l.strip_prefix("counts ") {
+        let mut v: Vec<u64> = n.split(' ').map(|x| x.parse().unwrap()).collect();
+        v[1] += 1;
+        format!("counts {} {} {} {}\n", v[0], v[1], v[2], v[3])
+    } else { format!("{l}\n") }).collect();
+    f.db.wstore(c).unwrap().write(|w| w.put(STATE, &sk, val.as_bytes())).unwrap();
+    let log_rows = f.db.store(c).read(|r| r.scan_prefix(ADDR_LOG, b"")).unwrap().len();
+    let tmp = f._dir.path().join("tmp");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let e = f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).expect_err("counts differ").to_string();
+    assert!(e.contains("log is kept"), "{e}");
+    assert_eq!(f.db.store(c).read(|r| r.scan_prefix(ADDR_LOG, b"")).unwrap().len(), log_rows, "log untouched");
+    assert!(f.db.store(c).read(|r| r.get(STATE, &k_state(c, crate::addrbuild::LOG_CLEARED))).unwrap().is_none());
+}
+
+/// A damaged or cut-short run file stops the build with an error (never a shorter index).
+#[test]
+fn address_build_refuses_a_damaged_run_file() {
+    let live = fixture();
+    let blocks = busy_chain(&live.g, 40);
+    let c = live.p.chain_no;
+    for how in ["flip", "cut"] {
+        let f = fixture();
+        f.db.connect_blocks_with(f.p, &blocks, true, true).unwrap();
+        let files = build_stopped_in(&f, "step 1 of 6");
+        let p = files.iter().find(|p| p.to_string_lossy().contains("-H-")).expect("a history run").clone();
+        let mut raw = std::fs::read(&p).unwrap();
+        match how {
+            "flip" => {
+                let i = 12 + (raw.len() - 28) / 2;
+                raw[i] ^= 0x01;
+            }
+            _ => {
+                raw.remove(20);
+            }
+        }
+        std::fs::write(&p, raw).unwrap();
+        let tmp = f._dir.path().join("tmp");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let e = f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).expect_err(how).to_string();
+        assert!(e.contains("run file") && (e.contains("damaged") || e.contains("cut short")), "{how}: {e}");
+        assert!(f.db.addresses_pending(c).unwrap(), "{how}: still pending");
     }
 }
 

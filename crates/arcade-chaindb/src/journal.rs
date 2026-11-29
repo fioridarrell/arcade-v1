@@ -104,17 +104,23 @@ pub fn from_key(c: u16, family: u8) -> Vec<u8> {
     k_state(c, &format!("journal_from:{family}"))
 }
 
-/// After an indexer connected block `height`: its journal record from the changes logged since
-/// `from`, kept in `tables` only. Written through the log, so a reorg takes it back. The first
-/// journal of a family on a chain also notes its height (journals run on from there).
-pub fn write(l: &Logged, c: u16, family: u8, tables: &[&str], height: u32, from: usize) -> Result<()> {
+/// The record of the changes logged since `from` (a [`Logged::len`]) in `tables`: what [`write`] keeps for a
+/// block, and what a block run again over fetched state must come out as (docs/INDEXINIT.md §3.4, crate::ixfold).
+pub fn record_of(l: &Logged, tables: &[&str], from: usize) -> Result<Vec<u8>> {
     let touched: BTreeSet<(String, Vec<u8>)> = l.touched_since(from).into_iter().filter(|(t, _)| tables.contains(&t.as_str())).collect();
     let mut rows = Vec::with_capacity(touched.len());
     for (table, key) in touched {
         let val = l.get(&table, &key)?;
         rows.push((table, key, val));
     }
-    l.put(JOURNAL, &k_journal(c, family, height), &encode(&rows))?;
+    Ok(encode(&rows))
+}
+
+/// After an indexer connected block `height`: its journal record from the changes logged since
+/// `from`, kept in `tables` only. Written through the log, so a reorg takes it back. The first
+/// journal of a family on a chain also notes its height (journals run on from there).
+pub fn write(l: &Logged, c: u16, family: u8, tables: &[&str], height: u32, from: usize) -> Result<()> {
+    l.put(JOURNAL, &k_journal(c, family, height), &record_of(l, tables, from)?)?;
     if l.get(STATE, &from_key(c, family))?.is_none() {
         l.put(STATE, &from_key(c, family), &height.to_be_bytes())?;
     }

@@ -158,6 +158,17 @@ impl Store {
             ..Default::default()
         };
         let db = Database::open_with_options(path.as_ref(), opts)?;
+        // Split a full page in the middle, not where the new key lands. libmdbx 0.14 defaults to
+        // splitting at the insertion point (fewer pages written per commit), which leaves tables
+        // written in random key order (address history, spends, coins, the tx index) half-full
+        // pages for good: ~135 bytes per 55-byte history row instead of ~100 (tests: 135.6 ->
+        // 101.3; txs 64.7 -> 47.3; spends 71.7 -> 53.3). Writes in key order are unchanged (a key
+        // that lands at a page's end still splits there). Not stored in the file: pages already
+        // written stay as they are, new splits are balanced.
+        let rc = unsafe { mdbx_sys::mdbx_env_set_option(db.ptr().0, mdbx_sys::MDBX_opt_prefer_waf_insteadof_balance, 0) };
+        if rc != 0 {
+            return Err(StoreError::Other(format!("mdbx: setting page splits failed ({rc})")));
+        }
         let store = Store { db, schema, id: next_id() };
         store.init()?;
         Ok(store)

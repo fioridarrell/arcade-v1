@@ -889,7 +889,8 @@ impl ChainDb {
                     let Some((i, p)) = all.get(n) else { return };
                     let r = (|| -> Result<u64> {
                         // On disk for good (files from older versions weren't synced when written).
-                        std::fs::File::open(p).and_then(|f| f.sync_all()).map_err(io)?;
+                        // Opened for writing: Windows refuses to flush a file opened read-only.
+                        std::fs::OpenOptions::new().write(true).open(p).and_then(|f| f.sync_all()).map_err(io)?;
                         let mut rd = RunReader::open(p)?;
                         let (mut n, mut b) = (0u64, 0u64);
                         while rd.next(&mut b)?.is_some() {

@@ -1633,7 +1633,12 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
     let arc = crate::arcborrow::is(p);
     let their = if arc {
         if tip.is_none() {
-            set("Borrowed · checking the chain's headers".into());
+            // With the height reached: the status was polled between rounds and never showed how far it had got
+            // (Kiko 2026-11-29: the Pi 3's jump to the release checkpoint wasn't visible).
+            set(match crate::arcborrow::header_height().filter(|h| *h > 0) {
+                Some(h) => format!("Borrowed · checking the chain's headers: block {h} of {their}"),
+                None => "Borrowed · checking the chain's headers".into(),
+            });
         }
         let (top, more) = crate::arcborrow::sync(node, p, their as u64, &|calls| call(node, &addr, p, calls)).inspect_err(|x| fail(&addr, x))?;
         if more {

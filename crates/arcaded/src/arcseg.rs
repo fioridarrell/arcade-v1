@@ -98,6 +98,8 @@ pub fn forget(gone: &[Item]) {
 /// blob of every waiting item went over it once the pool grew past 64 KB, and the link dropped it whole, so
 /// arcades that don't write blocks never got their audit answers into one and were never paid.
 pub const ITEMS_FRAME: usize = 48 * 1024;
+/// Most bytes of waiting items one peer is sent in one turn of its link's loop (an item bigger than that goes alone).
+const TURN_BYTES: usize = 2 * ITEMS_FRAME;
 
 /// Items for a peer, when it is due them: all of them, one after another, cut into blobs of at most
 /// ITEMS_FRAME bytes (an item is never split; one bigger than that goes alone). Empty when none are due.
@@ -117,15 +119,35 @@ pub fn due_for(peer: &str) -> Vec<Vec<u8>> {
         Some(t) if t.version == v => return Vec::new(),
         Some(_) => false,
     };
-    let picked: Vec<(Hash, Vec<u8>)> = {
-        let sent = p.told.get(peer).map(|t| &t.sent);
-        p.items.iter().map(|(e, _)| (key(e), e)).filter(|(k, _)| all || !sent.is_some_and(|s| s.contains(k))).map(|(k, e)| (k, e.clone())).collect()
-    };
-    let t = p.told.entry(peer.to_string()).or_insert_with(|| Told { version: v, all_at: now, sent: HashSet::new() });
-    t.version = v;
+    let t = p.told.entry(peer.to_string()).or_insert_with(|| Told { version: v.wrapping_sub(1), all_at: now, sent: HashSet::new() });
     if all {
         t.all_at = now;
         t.sent.clear();
+    }
+    // At most TURN_BYTES in one turn of the link, the rest in its next turns (2026-11-29: after a restart the GX10 and
+    // an overloaded Kiko each wrote their whole pool to the other on every new link before reading; both sat in their
+    // writes for 10 s and more, the link timed out, and the next link began the same way, twice a minute for an hour).
+    let mut picked: Vec<(Hash, Vec<u8>)> = Vec::new();
+    let (mut bytes, mut more) = (0usize, false);
+    {
+        let sent = &p.told[peer].sent;
+        for (e, _) in p.items.iter() {
+            let k = key(e);
+            if sent.contains(&k) {
+                continue;
+            }
+            if !picked.is_empty() && bytes + e.len() > TURN_BYTES {
+                more = true;
+                break;
+            }
+            bytes += e.len();
+            picked.push((k, e.clone()));
+        }
+    }
+    let t = p.told.get_mut(peer).unwrap();
+    // The peer is up to date only once nothing is left over: until then the next turn goes on from here.
+    if !more {
+        t.version = v;
     }
     t.sent.extend(picked.iter().map(|(k, _)| *k));
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -1403,7 +1425,16 @@ mod tests {
         for i in &items {
             add(i.clone());
         }
-        let blobs = due_for("peer-big");
+        // Turn after turn of the peer's link, until nothing is left for it.
+        let mut blobs = Vec::new();
+        loop {
+            let turn = due_for("peer-big");
+            if turn.is_empty() {
+                break;
+            }
+            assert!(turn.iter().map(|b| b.len()).sum::<usize>() <= TURN_BYTES, "no more than TURN_BYTES in one turn");
+            blobs.extend(turn);
+        }
         assert!(blobs.len() > 1, "cut into several frames");
         assert!(blobs.iter().all(|b| b.len() <= ITEMS_FRAME), "each under the frame limit");
         // Every item comes back out whole, in order, from the blobs one after another.

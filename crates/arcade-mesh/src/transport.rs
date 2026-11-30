@@ -37,6 +37,97 @@ fn peek_tcp(s: &TcpStream, d: Duration) -> io::Result<bool> {
 
 pub struct Tcp {
     pub stream: TcpStream,
+    /// Bytes read but not yet taken as frames: the rest of a frame a read timeout cut short (it was lost before, and
+    /// the next frame was read from its middle), and what came in while a send waited for room.
+    inbuf: Vec<u8>,
+}
+
+/// Most bytes a send that is waiting for room takes in meanwhile. Two arcades writing to each other faster than either
+/// read both blocked in their writes until the 10 s write timeout ended the link (the ThinkPad's links to the GX10,
+/// 2026-11-30, every ~25 s until UDP took the sends over); reading while a write waits breaks that, up to this much.
+const INBUF_MAX: usize = 8 * 1024 * 1024;
+/// A send that moves no byte for this long fails (the write timeout it had before).
+const SEND_STALL: Duration = Duration::from_secs(10);
+
+#[cfg(target_os = "linux")]
+const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+#[cfg(all(unix, not(target_os = "linux")))]
+const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT; // (Rust programs ignore SIGPIPE)
+
+impl Tcp {
+    pub fn new(stream: TcpStream) -> Tcp {
+        Tcp { stream, inbuf: Vec::new() }
+    }
+
+    /// A whole frame's body from `inbuf`, when one is there.
+    fn take_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.inbuf.len() < 4 {
+            return Ok(None);
+        }
+        let n = u32::from_be_bytes(self.inbuf[..4].try_into().unwrap()) as usize;
+        if n > MAX_INBOUND {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+        }
+        if self.inbuf.len() < 4 + n {
+            return Ok(None);
+        }
+        let b = self.inbuf[4..4 + n].to_vec();
+        self.inbuf.drain(..4 + n);
+        Ok(Some(b))
+    }
+
+    /// Write all of `b`; while the socket has no room, what the peer sends is read into `inbuf` (unix).
+    #[cfg(unix)]
+    fn write_reading(&mut self, b: &[u8]) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let fd = self.stream.as_raw_fd();
+        let mut off = 0usize;
+        let mut moved = std::time::Instant::now();
+        let mut chunk = [0u8; 16 * 1024];
+        while off < b.len() {
+            // SAFETY: send on our own socket's fd with a buffer slice we own; MSG_DONTWAIT makes this one call
+            // non-blocking without changing the socket's mode (its reads keep their timeout).
+            let w = unsafe { libc::send(fd, b[off..].as_ptr() as *const libc::c_void, b.len() - off, SEND_FLAGS) };
+            if w > 0 {
+                off += w as usize;
+                moved = std::time::Instant::now();
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            if w == 0 || !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+                return Err(if w == 0 { io::Error::new(io::ErrorKind::WriteZero, "wrote nothing") } else { e });
+            }
+            if moved.elapsed() >= SEND_STALL {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("send moved nothing for {} s", SEND_STALL.as_secs())));
+            }
+            let room = self.inbuf.len() < INBUF_MAX;
+            let mut pfd = libc::pollfd { fd, events: libc::POLLOUT | if room { libc::POLLIN } else { 0 }, revents: 0 };
+            // SAFETY: one pollfd we own, count 1.
+            let r = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if room && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                // SAFETY: recv into our own stack buffer; MSG_DONTWAIT, so it never blocks.
+                let n = unsafe { libc::recv(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len(), libc::MSG_DONTWAIT) };
+                if n > 0 {
+                    self.inbuf.extend_from_slice(&chunk[..n as usize]);
+                } else if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed while we were sending"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn write_reading(&mut self, b: &[u8]) -> io::Result<()> {
+        self.stream.write_all(b)
+    }
 }
 
 impl Transport for Tcp {
@@ -47,23 +138,30 @@ impl Transport for Tcp {
         let mut b = Vec::with_capacity(4 + body.len());
         b.extend_from_slice(&(body.len() as u32).to_be_bytes());
         b.extend_from_slice(body);
-        self.stream.write_all(&b)
+        self.write_reading(&b)
     }
+    /// The next frame. A read timeout keeps what was read so far (the next call goes on from there).
     fn recv(&mut self) -> io::Result<Vec<u8>> {
-        let mut l = [0u8; 4];
-        self.stream.read_exact(&mut l)?;
-        let n = u32::from_be_bytes(l) as usize;
-        if n > MAX_INBOUND {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if let Some(b) = self.take_frame()? {
+                return Ok(b);
+            }
+            let n = self.stream.read(&mut chunk)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+            }
+            self.inbuf.extend_from_slice(&chunk[..n]);
         }
-        let mut b = vec![0u8; n];
-        self.stream.read_exact(&mut b)?;
-        Ok(b)
     }
     fn set_read_timeout(&mut self, d: Duration) -> io::Result<()> {
         self.stream.set_read_timeout(Some(d))
     }
     fn wait_readable(&mut self, d: Duration) -> io::Result<bool> {
+        // A whole frame already here is ready; a part of one waits for the rest like an empty buffer.
+        if self.inbuf.len() >= 4 && self.inbuf.len() >= 4 + u32::from_be_bytes(self.inbuf[..4].try_into().unwrap()) as usize {
+            return Ok(true);
+        }
         peek_tcp(&self.stream, d)
     }
     fn describe(&self) -> String {
@@ -538,5 +636,82 @@ mod ws_server_tests {
         w.send(b"ok").unwrap();
         assert!(w.recv().is_err(), "unmasked client frame");
         client.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+
+    fn pair() -> (Tcp, Tcp) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, _) = l.accept().unwrap();
+        for s in [&a, &b] {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            small_buffers(s);
+        }
+        (Tcp::new(a), Tcp::new(b))
+    }
+
+    /// Small socket buffers, so a few hundred kB fill both ways as a busy link's megabytes do.
+    #[cfg(unix)]
+    fn small_buffers(s: &TcpStream) {
+        use std::os::unix::io::AsRawFd;
+        let v: libc::c_int = 32 * 1024;
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            // SAFETY: setsockopt on our own socket with an int we own.
+            unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, opt, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        }
+    }
+    #[cfg(not(unix))]
+    fn small_buffers(_: &TcpStream) {}
+
+    /// Both ends send a large backlog before reading anything: with blocking writes both stuck until the write
+    /// timeout; now each takes the other's frames in while it waits, and both get everything, in order.
+    #[cfg(unix)]
+    #[test]
+    fn both_ends_sending_at_once_do_not_block_each_other() {
+        let (a, b) = pair();
+        const N: usize = 120; // 120 x 60 kB ≈ 7 MB each way, far over the buffers
+        let run = |mut t: Tcp, tag: u8| {
+            std::thread::spawn(move || {
+                for i in 0..N {
+                    let mut body = vec![tag; 60 * 1024];
+                    body[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                    t.send(&body).unwrap();
+                }
+                for i in 0..N {
+                    let f = t.recv().unwrap();
+                    assert_eq!(f.len(), 60 * 1024);
+                    assert_eq!(u32::from_be_bytes(f[..4].try_into().unwrap()) as usize, i);
+                    assert_eq!(f[100], if tag == 1 { 2 } else { 1 });
+                }
+            })
+        };
+        let t0 = std::time::Instant::now();
+        let (ha, hb) = (run(a, 1), run(b, 2));
+        ha.join().unwrap();
+        hb.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(8), "took {:?}", t0.elapsed());
+    }
+
+    /// A frame whose rest comes after the read timeout: the part read stays, and the next recv returns the whole frame
+    /// (it used to be lost, and the next frame was read from its middle).
+    #[test]
+    fn a_frame_cut_by_the_read_timeout_is_kept() {
+        let (mut a, mut b) = pair();
+        b.set_read_timeout(Duration::from_millis(100)).unwrap();
+        let body = vec![7u8; 1000];
+        let mut wire = (body.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(&body);
+        a.stream.write_all(&wire[..500]).unwrap();
+        let e = b.recv().unwrap_err();
+        assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{e}");
+        assert!(!b.wait_readable(Duration::from_millis(10)).unwrap(), "half a frame isn't ready");
+        a.stream.write_all(&wire[500..]).unwrap();
+        a.send(b"next").unwrap();
+        assert_eq!(b.recv().unwrap(), body);
+        assert_eq!(b.recv().unwrap(), b"next");
     }
 }

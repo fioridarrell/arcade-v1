@@ -204,7 +204,7 @@ impl Link {
     /// Run the handshake over an established TCP stream.
     pub fn handshake(stream: TcpStream, net: &str, identity: &SigningKey, dialer: bool, listen: Option<u16>) -> Result<Link> {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        Self::handshake_over(Box::new(crate::transport::Tcp { stream }), net, identity, dialer, listen)
+        Self::handshake_over(Box::new(crate::transport::Tcp::new(stream)), net, identity, dialer, listen)
     }
 
     /// Run the handshake over any transport (TCP, WebSocket).
@@ -328,7 +328,7 @@ impl Link {
         let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(10))?;
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        Self::handshake_lane(Box::new(crate::transport::Tcp { stream }), net, identity, true, None, Some(lane))
+        Self::handshake_lane(Box::new(crate::transport::Tcp::new(stream)), net, identity, true, None, Some(lane))
     }
 
     /// Dial (see `dial`) and set the read timeout, for a link that asks questions; errors as text.

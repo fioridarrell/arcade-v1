@@ -246,6 +246,7 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "hex",
+ "libc",
  "rand 0.8.8",
  "rustls",
  "serde_json",

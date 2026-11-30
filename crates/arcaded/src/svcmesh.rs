@@ -444,7 +444,7 @@ pub fn on_frame(node: &Node, peer: &str, f: &Frame) {
     match f.head["op"].as_str().unwrap_or("") {
         "offer" => on_offer(node, &f.head),
         "q" => on_piece(node, peer, f),
-        "lane" => crate::svclane::peer_takes(peer),
+        "lane" => crate::svclane::peer_takes(peer, f.head["can"] != false),
         _ => {}
     }
 }

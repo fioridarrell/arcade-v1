@@ -1218,7 +1218,7 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
     crate::crvia::up(&peer);
     // Service frames get a lane of their own beside this link, where the other arcade knows lanes (svclane.rs).
     crate::svclane::link_up(&peer, addr, own);
-    if let Some(f) = crate::svclane::hello() {
+    if let Some(f) = crate::svclane::hello(&peer) {
         link.send(&f)?;
     }
     // Code releases and the files held here are told again on each new link (arccode::link_up, 2026-11-21).

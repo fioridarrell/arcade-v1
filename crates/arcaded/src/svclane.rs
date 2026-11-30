@@ -83,9 +83,10 @@ pub fn init(node: Arc<Node>) {
     let _ = NODE.set(node);
 }
 
-/// What a mesh link says first about lanes.
-pub fn hello() -> Option<Frame> {
-    on().then(|| Frame::new(json!({"t": "sv", "op": "lane"})))
+/// What a mesh link to `peer` says first about lanes: that this arcade knows them, and whether it has an address to
+/// dial one at (`can`).
+pub fn hello(peer: &str) -> Option<Frame> {
+    on().then(|| Frame::new(json!({"t": "sv", "op": "lane", "can": peers().get(peer).is_some_and(|p| p.addr.is_some())})))
 }
 
 /// A lane can be dialed at a mesh link's address when it is plain `host:port` with a real port (an inbound link's
@@ -115,14 +116,16 @@ pub fn link_down(peer: &str) {
     }
 }
 
-/// `peer` said it knows lanes. Of the two arcades the one with the lower node id dials the lane at once, so it is up
-/// before the first service frame (a voice turn's first request otherwise went the slow way while the lane was
-/// dialed); the other one dials only when it has a frame to send and still no lane (the first had no address to dial).
-pub fn peer_takes(peer: &str) {
+/// `peer` said it knows lanes (`can`: it has an address to dial one at). Of the two arcades the one with the lower
+/// node id dials the lane at once, so it is up before the first service frame (a voice turn's first request otherwise
+/// went the slow way while the lane was dialed); the other one dials at once only when the first said it can't (an
+/// arcade that takes no inbound links has no address to give), and otherwise when it has a frame to send and still no
+/// lane.
+pub fn peer_takes(peer: &str, can: bool) {
     if !on() {
         return;
     }
-    let first = NODE.get().is_some_and(|n| n.id_hex().as_str() < peer);
+    let first = !can || NODE.get().is_some_and(|n| n.id_hex().as_str() < peer);
     let dial = {
         let mut all = peers();
         let Some(p) = all.get_mut(peer) else { return };

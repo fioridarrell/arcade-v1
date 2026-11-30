@@ -1404,12 +1404,24 @@ mod tests {
             let e = encoded(i);
             blobs.iter().any(|b| b.windows(e.len()).any(|w| w == e.as_slice()))
         };
-        assert!(has(&due_for("peer-x"), &a));
+        // Everything due for a peer, turn after turn of its link (a turn sends at most TURN_BYTES, and other tests
+        // share the pool and may have filled it).
+        let all_due = |peer: &str| {
+            let mut out = Vec::new();
+            loop {
+                let turn = due_for(peer);
+                if turn.is_empty() {
+                    return out;
+                }
+                out.extend(turn);
+            }
+        };
+        assert!(has(&all_due("peer-x"), &a));
         // (Other tests share the pool and may add items meanwhile: what matters is that `a` isn't sent again.)
-        assert!(!has(&due_for("peer-x"), &a), "an item a peer has had isn't sent again (until SEND_ALL_EVERY)");
+        assert!(!has(&all_due("peer-x"), &a), "an item a peer has had isn't sent again (until SEND_ALL_EVERY)");
         let b = entry(RANGE, 2);
         add(b.clone());
-        let next = due_for("peer-x");
+        let next = all_due("peer-x");
         assert!(has(&next, &b) && !has(&next, &a), "a new item goes, alone: the ones it had stay unsent");
         forget(&[a.clone(), b.clone()]);
         assert!(!waiting().contains(&a) && !waiting().contains(&b));

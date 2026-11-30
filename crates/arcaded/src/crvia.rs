@@ -135,8 +135,19 @@ pub fn on_answer(peer: &str, f: &Frame) -> bool {
     true
 }
 
-/// Queue a frame for `peer`'s link.
+/// Queue a frame for `peer`: a service frame for its lane while it has one (svclane.rs), anything else, and service
+/// frames without a lane, for its mesh link.
 pub fn send(peer: &str, f: Frame) -> Result<(), String> {
+    match crate::svclane::send(peer, &f) {
+        crate::svclane::Sent::Lane => return Ok(()),
+        crate::svclane::Sent::Full => return Err("its mesh link is not sending".into()),
+        crate::svclane::Sent::No => {}
+    }
+    queue(peer, f)
+}
+
+/// Queue a frame for `peer`'s mesh link.
+pub fn queue(peer: &str, f: Frame) -> Result<(), String> {
     let mut all = PEERS.lock().unwrap();
     let p = all.get_mut(peer).filter(|p| p.links > 0).ok_or("its mesh link is down")?;
     if p.out.len() >= MAX_OUT {

@@ -1080,6 +1080,13 @@ fn accept(node: Arc<Node>, l: std::net::TcpListener) {
                 over_cap(ip, &link.peer_id);
                 return;
             };
+            // A lane beside a mesh link we already have with that arcade: service frames only (svclane.rs).
+            if link.peer_lane.as_deref() == Some(crate::svclane::KIND) {
+                return crate::svclane::accept(&node, &mut link, &peer_ip);
+            }
+            if link.peer_lane.is_some() {
+                return; // a kind of lane this version doesn't know
+            }
             let addr = format!("{peer_ip}:{}", link.peer_listen.unwrap_or(0));
             note_direct(&link.peer_id, ip);
             let key = crate::node::link_add(&node.links, &addr, &link.peer_id, now());
@@ -1209,6 +1216,11 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
     crate::relaysvc::link_up(link);
     // Borrowers here may send their batches over this link (a lender they can't dial).
     crate::crvia::up(&peer);
+    // Service frames get a lane of their own beside this link, where the other arcade knows lanes (svclane.rs).
+    crate::svclane::link_up(&peer, addr, own);
+    if let Some(f) = crate::svclane::hello(&peer) {
+        link.send(&f)?;
+    }
     // Code releases and the files held here are told again on each new link (arccode::link_up, 2026-11-21).
     crate::arccode::link_up(&peer);
     let mut last_me = std::time::Instant::now();
@@ -1219,6 +1231,7 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
         serve_loop(node, link, addr, &peer, conn, &mut cr_reqs, &mut last_ping, &mut sent_outbox, &mut last_sz, &mut last_hold, &mut last_me, &mut last_offer)
     });
     crate::crvia::down(&peer);
+    crate::svclane::link_down(&peer);
     if own {
         let mut d = direct_links();
         if let Some(n) = d.get_mut(&peer) {
@@ -1251,6 +1264,12 @@ fn slow_step(peer: &str, what: &str, t: Instant) {
     if e > SLOW_STEP {
         eprintln!("mesh: link {}: {what} took {:.1} s", &peer[..peer.len().min(16)], e.as_secs_f64());
     }
+}
+
+/// ARCADE_TEST_TURN_DELAY_MS: a pause in every link's turn of chores (tests only; unset: none).
+fn turn_delay() -> Option<Duration> {
+    static D: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("ARCADE_TEST_TURN_DELAY_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis))
 }
 
 fn serve_loop(
@@ -1350,6 +1369,10 @@ fn serve_loop(
                 link.send(&Frame::new(json!({"t": "ping", "n": crate::linkrtt::ping_n(peer)})))?;
                 crate::udpsvc::keepalive(link)?;
                 *last_ping = std::time::Instant::now();
+            }
+            // Tests only (tests/regtest/lanenet.py): every turn of chores takes this much longer, as a busy link's does.
+            if let Some(d) = turn_delay() {
+                std::thread::sleep(d);
             }
             // The whole turn of chores (each one under SLOW_STEP can still add up), and the frame being handled is
             // timed without it (2026-11-22: "frame sub took 13 s" counted the turn that came after the frame).

@@ -786,8 +786,18 @@ fn warm_seed(chain: &LocalChain, home: &std::path::Path) {
     *job = Some((task, None));
     drop(job);
     let _ = std::thread::Builder::new().name("arc draw seed".into()).spawn(move || {
+        // At the lowest priority, and given up between pieces once the tip wants another seed (2026-11-29: a seed's
+        // proof takes a laptop 20 to 100 minutes, each one for a tip that moved on ran to its end beside the next, and
+        // ten of them at arcaded's own priority filled a 4-thread ThinkPad: its mesh links answered seconds late and
+        // dropped, as the blocks' own proofs once did, see PROOF_THREADS).
+        crate::rulecheck::lowest_priority();
         let t0 = Instant::now();
-        let proof = if most > 1 { prove_in_pieces(&dir, &task.0, task.1, most) } else { Clock::Vdf.prove(&task.0, task.1) };
+        let wanted = || SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task);
+        let proof = if most > 1 { prove_in_pieces_until(&dir, &task.0, task.1, most, POT_PIECE, &|| !wanted()) } else { Clock::Vdf.prove(&task.0, task.1) };
+        if proof.is_none() && !wanted() {
+            eprintln!("arc: stopped a draw seed's proof of time ({} steps) the tip no longer wants, after {:.0} s", task.1, t0.elapsed().as_secs_f64());
+            return;
+        }
         eprintln!("arc: the draw seed's proof of time ({} steps) took {:.0} s", task.1, t0.elapsed().as_secs_f64());
         let mut job = SEED.lock().unwrap();
         if job.as_ref().is_some_and(|j| j.0 == task) {
@@ -1217,7 +1227,12 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
         if written.is_none() {
             let st = svc.st.lock().unwrap();
             let tip = st.chain.tip().id;
-            warm_seed(&st.chain, &node.home);
+            // Only once this copy is as far as the arcades it is linked to: while it catches up after a start the tip
+            // runs through the last blocks of one old epoch after another, and each began a seed's proof nobody
+            // needs (2026-11-29: ten of them after every restart of a laptop, 20 to 100 minutes each).
+            if svc.caught_up() {
+                warm_seed(&st.chain, &node.home);
+            }
             // A new tip, or an epoch's first block still waiting for its draw seed's proof: draw (again).
             let first_of_epoch = (st.chain.tip().height + 1) % params::EPOCH_BLOCKS == 0;
             if on != Some(tip) || (ticket.is_none() && first_of_epoch && !wrote.contains(&tip)) {

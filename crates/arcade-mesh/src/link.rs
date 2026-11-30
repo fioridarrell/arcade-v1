@@ -193,6 +193,10 @@ pub struct Link {
     /// The peer's node id (hex Ed25519 verify key), proved by its AUTH signature.
     pub peer_id: String,
     pub peer_listen: Option<u16>,
+    /// What the peer said this connection is for in its auth frame (`lane`), when it isn't an ordinary mesh link:
+    /// "sv" is a lane that carries only service frames (arcaded's svclane.rs). An arcade that doesn't know lanes
+    /// ignores the field, so a lane is only dialed to an arcade that said it takes them.
+    pub peer_lane: Option<String>,
     read_timeout: Duration,
 }
 
@@ -205,11 +209,23 @@ impl Link {
 
     /// Run the handshake over any transport (TCP, WebSocket).
     pub fn handshake_over(
+        t: Box<dyn crate::transport::Transport>,
+        net: &str,
+        identity: &SigningKey,
+        dialer: bool,
+        listen: Option<u16>,
+    ) -> Result<Link> {
+        Self::handshake_lane(t, net, identity, dialer, listen, None)
+    }
+
+    /// The handshake, saying in our auth frame what the connection is for (`lane`; None: an ordinary mesh link).
+    pub fn handshake_lane(
         mut t: Box<dyn crate::transport::Transport>,
         net: &str,
         identity: &SigningKey,
         dialer: bool,
         listen: Option<u16>,
+        lane: Option<&str>,
     ) -> Result<Link> {
         t.set_read_timeout(Duration::from_secs(10))?;
         let eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
@@ -231,6 +247,7 @@ impl Link {
             n_recv: 0,
             peer_id: String::new(),
             peer_listen: None,
+            peer_lane: None,
             read_timeout: Duration::from_secs(45),
         };
 
@@ -240,12 +257,16 @@ impl Link {
         msg.extend_from_slice(&keys.transcript);
         let sig = identity.sign(&msg);
         let my_id = hex::encode(identity.verifying_key().to_bytes());
-        link.send(&Frame::new(json!({
+        let mut mine = json!({
             "t": "auth",
             "key": my_id,
             "sig": hex::encode(sig.to_bytes()),
             "listen": listen,
-        })))?;
+        });
+        if let Some(l) = lane {
+            mine["lane"] = json!(l);
+        }
+        link.send(&Frame::new(mine))?;
 
         let auth = link.recv()?;
         if auth.kind() != "auth" {
@@ -272,6 +293,7 @@ impl Link {
             .map_err(|_| LinkError::Handshake("peer auth signature does not verify".into()))?;
         link.peer_id = key_hex.to_string();
         link.peer_listen = auth.head["listen"].as_u64().filter(|p| *p > 0 && *p < 65536).map(|p| p as u16);
+        link.peer_lane = auth.head["lane"].as_str().filter(|l| !l.is_empty() && l.len() <= 16).map(String::from);
         link.t.set_read_timeout(Duration::from_secs(45))?; // DEAD_AFTER
         Ok(link)
     }
@@ -297,6 +319,16 @@ impl Link {
         let s = TcpStream::connect_timeout(&sa, Duration::from_secs(10))?;
         s.set_nodelay(true)?;
         Self::handshake(s, net, identity, true, listen)
+    }
+
+    /// Dial `host:port` (TCP only) for a lane beside the mesh link we already have to that arcade (see `peer_lane`).
+    pub fn dial_lane(addr: &str, net: &str, identity: &SigningKey, lane: &str) -> Result<Link> {
+        use std::net::ToSocketAddrs;
+        let sa = addr.to_socket_addrs()?.next().ok_or_else(|| LinkError::Handshake(format!("cannot resolve {addr}")))?;
+        let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(10))?;
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        Self::handshake_lane(Box::new(crate::transport::Tcp { stream }), net, identity, true, None, Some(lane))
     }
 
     /// Dial (see `dial`) and set the read timeout, for a link that asks questions; errors as text.

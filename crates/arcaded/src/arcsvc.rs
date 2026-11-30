@@ -1227,7 +1227,12 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
         if written.is_none() {
             let st = svc.st.lock().unwrap();
             let tip = st.chain.tip().id;
-            warm_seed(&st.chain, &node.home);
+            // Only once this copy is as far as the arcades it is linked to: while it catches up after a start the tip
+            // runs through the last blocks of one old epoch after another, and each began a seed's proof nobody
+            // needs (2026-11-29: ten of them after every restart of a laptop, 20 to 100 minutes each).
+            if svc.caught_up() {
+                warm_seed(&st.chain, &node.home);
+            }
             // A new tip, or an epoch's first block still waiting for its draw seed's proof: draw (again).
             let first_of_epoch = (st.chain.tip().height + 1) % params::EPOCH_BLOCKS == 0;
             if on != Some(tip) || (ticket.is_none() && first_of_epoch && !wrote.contains(&tip)) {

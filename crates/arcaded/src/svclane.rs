@@ -115,12 +115,44 @@ pub fn link_down(peer: &str) {
     }
 }
 
-/// `peer` said it knows lanes.
+/// `peer` said it knows lanes. Of the two arcades the one with the lower node id dials the lane at once, so it is up
+/// before the first service frame (a voice turn's first request otherwise went the slow way while the lane was
+/// dialed); the other one dials only when it has a frame to send and still no lane (the first had no address to dial).
 pub fn peer_takes(peer: &str) {
-    if on() {
-        if let Some(p) = peers().get_mut(peer) {
-            p.takes = true;
-        }
+    if !on() {
+        return;
+    }
+    let first = NODE.get().is_some_and(|n| n.id_hex().as_str() < peer);
+    let dial = {
+        let mut all = peers();
+        let Some(p) = all.get_mut(peer) else { return };
+        p.takes = true;
+        if first { may_dial(p) } else { None }
+    };
+    if let Some(addr) = dial {
+        start_dial(peer, addr);
+    }
+}
+
+/// Whether a lane to this arcade is to be dialed now (then it counts as being dialed): its address.
+fn may_dial(p: &mut Peer) -> Option<String> {
+    let may = p.takes && p.links > 0 && p.lanes.is_empty() && !p.dialing && p.addr.is_some() && p.tried.is_none_or(|t| t.elapsed() > RETRY);
+    if may {
+        p.dialing = true;
+        p.tried = Some(Instant::now());
+    }
+    may.then(|| p.addr.clone().unwrap())
+}
+
+fn start_dial(peer: &str, addr: String) {
+    let Some(node) = NODE.get().cloned() else { return done_dialing(peer) };
+    let peer = peer.to_string();
+    let name = format!("svc lane {}", &peer[..peer.len().min(6)]);
+    if std::thread::Builder::new().name(name).spawn({
+        let peer = peer.clone();
+        move || dial_lane(&node, &peer, &addr)
+    }).is_err() {
+        done_dialing(&peer);
     }
 }
 
@@ -154,18 +186,10 @@ pub fn send(peer: &str, f: &Frame) -> Sent {
             p.out.push_back(f.clone());
             return Sent::Lane;
         }
-        let may = p.takes && p.links > 0 && !p.dialing && p.addr.is_some() && p.tried.is_none_or(|t| t.elapsed() > RETRY);
-        if may {
-            p.dialing = true;
-            p.tried = Some(Instant::now());
-        }
-        may.then(|| p.addr.clone().unwrap())
+        may_dial(p)
     };
-    if let (Some(addr), Some(node)) = (dial, NODE.get().cloned()) {
-        let peer = peer.to_string();
-        let _ = std::thread::Builder::new().name(format!("svc lane {}", &peer[..peer.len().min(6)])).spawn(move || dial_lane(&node, &peer, &addr));
-    } else if let Some(p) = peers().get_mut(peer).filter(|p| p.dialing && p.lanes.is_empty() && NODE.get().is_none()) {
-        p.dialing = false;
+    if let Some(addr) = dial {
+        start_dial(peer, addr);
     }
     Sent::No
 }

@@ -5,8 +5,8 @@ A, B answers a service "talk" with a stream of small answers 100 ms apart (as a 
 Every link's turn of chores is made slow (ARCADE_TEST_TURN_DELAY_MS=1500 on both), as a busy link's is: frames that
 wait for the turn arrive seconds late and in bursts.
 
-1. With lanes: the first ask dials the lane; a stream then arrives as it is made (first answer and every gap well
-   under the turn's delay), whoever asks.
+1. With lanes: the lane comes up with the link (the arcade with the lower node id dials it); a stream arrives as it
+   is made from the first ask on (first answer and every gap well under the turn's delay), whoever asks.
 2. B restarts: the lane comes back with the link, and streams are quick again.
 3. B restarts without lanes (ARCADE_SVC_LANE=0, as an arcade that doesn't know them): no lane is dialed or taken, and
    asks still answer over the mesh link (slowly, by the turn: what the lane is for).
@@ -158,11 +158,8 @@ def main():
 
     print("1. With lanes")
     check("A has B's link", wait("A's link", lambda: row("A", idb).get("linked"), 120))
-    check("no lane before anything is asked", row("A", idb).get("svc_lanes") == 0)
-    first, gap, order, n = stream("A", idb)
-    print(f"    the first ask (dials the lane): first answer {first:.2f} s, longest gap {gap:.2f} s, {n} answers")
-    check("the first ask answers whole and in order", order)
-    check("a lane is up, both ends", wait("lane", lambda: row("A", idb).get("svc_lanes", 0) >= 1 and row("B", ida).get("svc_lanes", 0) >= 1, 30))
+    check("the lane comes up with the link, before anything is asked (both ends)", wait("lane", lambda: row("A", idb).get("svc_lanes", 0) >= 1 and row("B", ida).get("svc_lanes", 0) >= 1, 30))
+    check("one lane, not one from each side", row("A", idb).get("svc_lanes") == 1)
     for asker, to, name in (("A", idb, "A asks B"), ("B", ida, "B asks A")):
         first, gap, order, n = stream(asker, to)
         print(f"    {name}: first answer {first:.2f} s, longest gap {gap:.2f} s, {n} answers")
@@ -177,7 +174,6 @@ def main():
     start("B", peer="A")
     talk_helper("B")
     check("linked again", wait("link", lambda: row("A", idb).get("linked"), 120))
-    stream("A", idb)
     check("a lane is up again", wait("lane", lambda: row("A", idb).get("svc_lanes", 0) >= 1, 30))
     first, gap, order, n = stream("A", idb)
     print(f"    A asks B: first answer {first:.2f} s, longest gap {gap:.2f} s")

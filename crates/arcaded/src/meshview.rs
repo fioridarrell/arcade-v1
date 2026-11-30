@@ -197,6 +197,8 @@ pub fn overview(node: &Node) -> Value {
             // The link's round trip (crate::linkrtt): the least of its last pongs, so a busy moment doesn't show.
             // None when not linked (shown "—") or before its first pong.
             "ping_ms": ping.map(|p| p.0),
+            // Lanes for service frames beside the mesh link (svclane.rs): 0 where the other arcade has none.
+            "svc_lanes": crate::svclane::lanes(&id),
             "ping_via": ping.map(|p| if p.1 { "relay" } else { "link" }),
             // What it runs on, when its operator shares it (crate::sysinfo): reported by it, rounded.
             "machine": crate::sysinfo::machine(&id),

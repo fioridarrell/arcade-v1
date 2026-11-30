@@ -143,6 +143,7 @@ mod linkrtt;
 mod udpsvc;
 mod relaysvc;
 mod samerouter;
+mod svclane;
 mod svcmesh;
 mod walletproofs;
 mod turnsvc;
@@ -937,6 +938,7 @@ fn main() {
         let stun_flag: Option<u16> = opt("--stun-port").map(|v| v.parse().unwrap_or_else(|_| fail_start(&format!("--stun-port {v}: give a port number"))));
         udpsvc::start(node.clone(), stun_flag);
         samerouter::start(node.clone());
+        svclane::init(node.clone());
         if let Some(port) = mesh_port {
             let n = node.clone();
             std::thread::Builder::new().name("mesh listen".into()).spawn(move || meshsvc::listen(n, port)).unwrap();

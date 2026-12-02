@@ -72,20 +72,20 @@ pub fn serve(node: &Node, net: &Net, link: &mut Link, head: &Value, frame: impl 
     let Some(seg) = head["seg"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| <Hash>::try_from(b).ok()) else { return Ok(()) };
     let Some(r) = crate::arcseal::replicas(node, net).into_iter().find(|r| r.segment == seg) else { return Ok(()) };
     let (first, count) = (head["first"].as_u64().unwrap_or(0), head["count"].as_u64().unwrap_or(0));
-    let Ok(hashes) = std::fs::read(r.dir.join("data.hashes")) else { return Ok(()) };
-    let all: Vec<Hash> = hashes.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
     let me = node.identity.verifying_key().to_bytes();
     match head["kind"].as_str() {
         Some("h") => {
-            let end = first.saturating_add(count.min(HASHES_PER_PAGE)).min(all.len() as u64);
+            let end = first.saturating_add(count.min(HASHES_PER_PAGE)).min(r.leaves);
             if first >= end {
                 return Ok(());
             }
-            let mut f = frame("la", json!({"id": id, "leaves": all.len()}));
-            f.blob = all[first as usize..end as usize].iter().flatten().copied().collect();
+            // The same bytes the old data.hashes file held for this page, rebuilt from the sealed leaves.
+            let Ok(blob) = r.data_hash_page(&me, first, end - first) else { return Ok(()) };
+            let mut f = frame("la", json!({"id": id, "leaves": r.leaves}));
+            f.blob = blob;
             link.send(&f)
         }
-        Some("r") if (1..=LEAVES_PER_RUN).contains(&count) && first + count <= all.len() as u64 => {
+        Some("r") if (1..=LEAVES_PER_RUN).contains(&count) && first + count <= r.leaves => {
             let mut blob = Vec::with_capacity(count as usize * DATA_LEAF);
             for i in first..first + count {
                 match r.data_leaf(&me, i) {
@@ -93,7 +93,7 @@ pub fn serve(node: &Node, net: &Net, link: &mut Link, head: &Value, frame: impl 
                     Err(_) => return Ok(()),
                 }
             }
-            let Ok(path) = merkle::run_path(&all, first, count) else { return Ok(()) };
+            let Ok(path) = r.data_run_path(&me, first, count) else { return Ok(()) };
             let mut f = frame("la", json!({"id": id, "first": first, "path": path.iter().map(hex::encode).collect::<Vec<_>>()}));
             f.blob = blob;
             link.send(&f)
@@ -555,8 +555,8 @@ pub fn answer(node: &Node, net: &Net, reg: &arcade_arc::registry::Registry) {
                 continue;
             }
             let leaves: Option<Vec<[u8; DATA_LEAF]>> = (first..first + count).map(|i| r.data_leaf(&me, i).ok()).collect();
-            let all: Option<Vec<Hash>> = std::fs::read(r.dir.join("data.hashes")).ok().map(|b| b.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect());
-            match (leaves, all.and_then(|a| merkle::run_path(&a, first, count).ok())) {
+            let path = r.data_run_path(&me, first, count).ok();
+            match (leaves, path) {
                 (Some(leaves), Some(path)) => {
                     eprintln!("arc: answered a reveal demand for {count} leaves of a segment this arcade holds");
                     crate::arcseg::add(Item::RevealAnswer(RevealAnswer { demand: id, run: Run { first, leaves, path } }));

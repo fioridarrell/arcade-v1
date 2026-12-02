@@ -4,16 +4,22 @@
 //!
 //! Files, under <home>/arc/<net>/sealed/<segment id hex>/:
 //!   sealed.bin     every leaf sealed (sloth::seal_leaf), 128 bytes each, in leaf order
-//!   sealed.hashes  the Merkle leaf hash of each sealed leaf (32 bytes each): the replica root's leaves
-//!   data.hashes    the Merkle leaf hash of each data leaf: the catalog root's leaves
+//!   tree.cache     the two Merkle trees' subtree roots (a few KB). The replica root is over the
+//!                  sealed leaves; the catalog root is over the data leaves (one unsealing each,
+//!                  with the owner's key). Both are fixed by sealed.bin, so the per-leaf hash
+//!                  files are not kept: a proof rebuilds one chunk of them (merkle::SUBTREE_BLOCK
+//!                  leaves) and reads the rest from here.
 //!   replica.json   {chain, family, first, last, bytes, leaves, segment, root, replica_root, sealed_at}
+//! A segment sealed earlier may still have sealed.hashes and data.hashes, one hash per leaf.
+//! Those are checked against replica.json, written out as tree.cache, read back, and only then
+//! removed. A file that doesn't match is left where it is.
 //! A segment is of a family: 0 the blocks, others an index's journals (arcade_chaindb::journal).
 //! While sealing, the segment's bytes are written to data.bin first (it goes once sealed: one
 //! copy on disk). The work is split over every core.
 
 use crate::node::Node;
 use arcade_arc::block::Opened;
-use arcade_arc::merkle::{self, Hash, RootBuilder};
+use arcade_arc::merkle::{self, Hash, RootBuilder, SubtreeBuilder, SubtreeCache};
 use arcade_arc::params::Net;
 use arcade_arc::sloth::{self, DATA_LEAF, SEALED_LEAF};
 use arcade_chain::params::ChainParams;
@@ -144,6 +150,18 @@ fn replicas_on_disk(node: &Node, net: &Net) -> Vec<Replica> {
     let Ok(rd) = std::fs::read_dir(&base) else { return Vec::new() };
     let mut out: Vec<Replica> = rd.filter_map(|e| read_replica(&e.ok()?.path())).collect();
     out.sort_by_key(|r| (r.chain.clone(), r.family, r.first));
+    // Old leaf-hash files are folded in here, once, so the disk comes back without waiting for
+    // each segment to be opened. A segment whose files don't check out is left as it was.
+    for r in &out {
+        if r.dir.join("data.hashes").exists() || r.dir.join("sealed.hashes").exists() {
+            if let Err(e) = migrate_hash_files(r) {
+                eprintln!(
+                    "arc: leaf hashes of {} stayed in place: {e}",
+                    hex::encode(&r.segment[..8])
+                );
+            }
+        }
+    }
     out
 }
 
@@ -272,29 +290,22 @@ fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, se
         return Err(format!("sealing: {e}"));
     }
     sealed.sync_all().map_err(io)?;
-    // 3. Both trees' leaf hashes, and their roots.
-    let mut data_tree = RootBuilder::new();
-    let mut sealed_tree = RootBuilder::new();
-    let mut dh = std::io::BufWriter::new(std::fs::File::create(dir.join("data.hashes")).map_err(io)?);
-    let mut sh = std::io::BufWriter::new(std::fs::File::create(dir.join("sealed.hashes")).map_err(io)?);
-    use std::io::Write;
+    // 3. Both trees' roots, and the subtree cache a proof rebuilds from. The per-leaf hashes are
+    //    not written: each one is the hash of a sealed leaf, or of that leaf unsealed.
+    let mut data_tree = TreePass::new(leaves)?;
+    let mut sealed_tree = TreePass::new(leaves)?;
     let mut s = [0u8; SEALED_LEAF];
     for i in 0..leaves {
-        let d = merkle::leaf_hash(&leaf_at(i).map_err(io)?);
+        data_tree.push(merkle::leaf_hash(&leaf_at(i).map_err(io)?))?;
         read_exact_at(&sealed, &mut s, i * SEALED_LEAF as u64).map_err(io)?;
-        let h = merkle::leaf_hash(&s);
-        data_tree.push_hash(d);
-        sealed_tree.push_hash(h);
-        dh.write_all(&d).map_err(io)?;
-        sh.write_all(&h).map_err(io)?;
+        sealed_tree.push(merkle::leaf_hash(&s))?;
     }
-    dh.flush().map_err(io)?;
-    sh.flush().map_err(io)?;
-    let data_root = data_tree.finish().map_err(|e| e.to_string())?;
+    let (data_root, data_cache) = data_tree.finish()?;
     if data_root != root {
         return Err("the blocks here don't make the catalog's root".into());
     }
-    let replica_root = sealed_tree.finish().map_err(|e| e.to_string())?;
+    let (replica_root, sealed_cache) = sealed_tree.finish()?;
+    commit_cache(dir, &encode_cache(&data_cache, &sealed_cache)?)?;
     // 4. One copy on disk: the unsealed bytes go.
     drop(data);
     std::fs::remove_file(&data_path).map_err(io)?;
@@ -313,6 +324,304 @@ fn hashes(path: &std::path::Path) -> Result<Vec<Hash>, String> {
     Ok(b.chunks_exact(32).map(|c| c.try_into().unwrap()).collect())
 }
 
+// ---------------- subtree cache (tree.cache) ----------------
+//
+// A segment used to keep every leaf hash of both trees: data.hashes for the catalog root and
+// sealed.hashes for the replica root, 32 bytes a leaf, about a third of the sealed bytes. Those
+// hashes are public and fixed by sealed.bin (a sealed leaf hashes as it stands; a data leaf is
+// one unsealing, then the same hash). tree.cache keeps the root of each RFC 6962 subtree of at
+// most merkle::SUBTREE_BLOCK leaves, for both trees. An opening recomputes that one chunk.
+
+const TREE_CACHE: &str = "tree.cache";
+const TREE_MAGIC: &[u8; 8] = b"ARC1TREE";
+const TREE_VERSION: u32 = 1;
+/// One writer of tree.cache at a time (a seal finishing and a migration of another segment).
+static TREE_WRITE: Mutex<()> = Mutex::new(());
+/// Hash files that don't match a verified cache, so they are not read again this run.
+static HASH_LEFT: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Both roots, built one leaf at a time: the full root, and the subtree cache that must make it.
+struct TreePass {
+    full: RootBuilder,
+    sub: SubtreeBuilder,
+}
+
+impl TreePass {
+    fn new(leaves: u64) -> Result<Self, String> {
+        Ok(Self {
+            full: RootBuilder::new(),
+            sub: SubtreeBuilder::new(leaves, merkle::SUBTREE_BLOCK).map_err(|e| e.to_string())?,
+        })
+    }
+
+    fn push(&mut self, hash: Hash) -> Result<(), String> {
+        self.full.push_hash(hash);
+        self.sub.push_hash(hash).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(Hash, SubtreeCache), String> {
+        let root = self.full.finish().map_err(|e| e.to_string())?;
+        let cache = self.sub.finish().map_err(|e| e.to_string())?;
+        if cache.root().map_err(|e| e.to_string())? != root {
+            return Err("the subtree roots don't make the tree's root".into());
+        }
+        Ok((root, cache))
+    }
+}
+
+fn encode_cache(data: &SubtreeCache, sealed: &SubtreeCache) -> Result<Vec<u8>, String> {
+    if data.leaves != sealed.leaves
+        || data.block != sealed.block
+        || data.ranges != sealed.ranges
+        || data.block != merkle::SUBTREE_BLOCK
+    {
+        return Err("the two trees don't cover the same leaves".into());
+    }
+    let n = data.ranges.len();
+    if data.roots.len() != n || sealed.roots.len() != n || n > u32::MAX as usize {
+        return Err("a tree's roots don't match its ranges".into());
+    }
+    let mut v = Vec::with_capacity(28 + n * 76);
+    v.extend_from_slice(TREE_MAGIC);
+    v.extend_from_slice(&TREE_VERSION.to_le_bytes());
+    v.extend_from_slice(&data.leaves.to_le_bytes());
+    v.extend_from_slice(&(data.block as u32).to_le_bytes());
+    v.extend_from_slice(&(n as u32).to_le_bytes());
+    for i in 0..n {
+        let (start, len) = data.ranges[i];
+        v.extend_from_slice(&start.to_le_bytes());
+        v.extend_from_slice(&len.to_le_bytes());
+        v.extend_from_slice(&data.roots[i]);
+        v.extend_from_slice(&sealed.roots[i]);
+    }
+    Ok(v)
+}
+
+fn decode_cache(bytes: &[u8]) -> Result<(SubtreeCache, SubtreeCache), String> {
+    if bytes.len() < 28 || &bytes[..8] != TREE_MAGIC {
+        return Err("not a tree cache".into());
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if version != TREE_VERSION {
+        return Err(format!("tree cache version {version}"));
+    }
+    let leaves = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+    let block = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as u64;
+    let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+    let need = count
+        .checked_mul(76)
+        .and_then(|n| n.checked_add(28))
+        .ok_or("tree cache too large")?;
+    if bytes.len() != need {
+        return Err("tree cache has the wrong length".into());
+    }
+    if block != merkle::SUBTREE_BLOCK {
+        return Err("tree cache was built for a different chunk size".into());
+    }
+    let expect = merkle::subtree_ranges(leaves, block);
+    if expect.len() != count {
+        return Err("tree cache doesn't cover this many leaves".into());
+    }
+    let mut ranges = Vec::with_capacity(count);
+    let mut data_roots = Vec::with_capacity(count);
+    let mut sealed_roots = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = 28 + i * 76;
+        let start = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+        if (start, len) != expect[i] {
+            return Err("tree cache ranges are not this tree's".into());
+        }
+        let mut data = [0u8; 32];
+        let mut sealed = [0u8; 32];
+        data.copy_from_slice(&bytes[at + 12..at + 44]);
+        sealed.copy_from_slice(&bytes[at + 44..at + 76]);
+        ranges.push((start, len));
+        data_roots.push(data);
+        sealed_roots.push(sealed);
+    }
+    Ok((
+        SubtreeCache {
+            leaves,
+            block,
+            ranges: ranges.clone(),
+            roots: data_roots,
+        },
+        SubtreeCache {
+            leaves,
+            block,
+            ranges,
+            roots: sealed_roots,
+        },
+    ))
+}
+
+/// Write `bytes` as tree.cache and read it back before returning. The caller deletes any old
+/// hash files only after this says the cache is the bytes it wrote.
+fn commit_cache(dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = dir.join("tree.cache.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        use std::io::Write;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    rename_retrying(&tmp, &dir.join(TREE_CACHE), MOVE_TRIES, &mut fs_rename)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let got = std::fs::read(dir.join(TREE_CACHE)).map_err(|e| e.to_string())?;
+    if got != bytes {
+        return Err("tree.cache didn't read back".into());
+    }
+    Ok(())
+}
+
+fn read_valid_cache(r: &Replica) -> Option<(SubtreeCache, SubtreeCache)> {
+    let (data, sealed) = decode_cache(&std::fs::read(r.dir.join(TREE_CACHE)).ok()?).ok()?;
+    if data.leaves != r.leaves || sealed.leaves != r.leaves {
+        return None;
+    }
+    (data.root().ok()? == r.root && sealed.root().ok()? == r.replica_root).then_some((data, sealed))
+}
+
+/// One old hash file, checked chunk by chunk against [`merkle::root`] of those leaves.
+fn cache_from_hash_file(path: &Path, leaves: u64) -> Result<(SubtreeCache, Hash), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let expect = leaves.checked_mul(32).ok_or("too many leaves")?;
+    if len != expect {
+        return Err(format!(
+            "{} has {len} bytes, not {leaves} leaf hashes",
+            path.display()
+        ));
+    }
+    let mut builder =
+        SubtreeBuilder::new(leaves, merkle::SUBTREE_BLOCK).map_err(|e| e.to_string())?;
+    let mut full = RootBuilder::new();
+    for (start, n) in merkle::subtree_ranges(leaves, merkle::SUBTREE_BLOCK) {
+        let mut buf = vec![0u8; n as usize * 32];
+        read_exact_at(&f, &mut buf, start * 32).map_err(|e| format!("{}: {e}", path.display()))?;
+        let hashes: Vec<Hash> = buf
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect();
+        let want = merkle::root(&hashes).map_err(|e| e.to_string())?;
+        let mut finished = None;
+        for h in &hashes {
+            full.push_hash(*h);
+            finished = builder.push_hash(*h).map_err(|e| e.to_string())?;
+        }
+        if finished != Some(want) {
+            return Err(format!(
+                "{}: a subtree root doesn't match its leaves",
+                path.display()
+            ));
+        }
+    }
+    let cache = builder.finish().map_err(|e| e.to_string())?;
+    let root = full.finish().map_err(|e| e.to_string())?;
+    if cache.root().map_err(|e| e.to_string())? != root {
+        return Err(format!(
+            "{}: the subtree roots don't make the file's root",
+            path.display()
+        ));
+    }
+    Ok((cache, root))
+}
+
+/// Delete `path` only when it is exactly `cache` (the same roots). A file that isn't is left,
+/// and not read again this run.
+fn remove_if_same(path: &Path, cache: &SubtreeCache, root: Hash) -> Result<(), String> {
+    if !path.exists() || HASH_LEFT.lock().unwrap().contains(path) {
+        return Ok(());
+    }
+    match cache_from_hash_file(path, cache.leaves) {
+        Ok((got, file_root)) if got == *cache && file_root == root => {
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        _ => {
+            if HASH_LEFT.lock().unwrap().insert(path.to_path_buf()) {
+                eprintln!(
+                    "arc: {} doesn't match tree.cache; left in place",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Fold data.hashes and sealed.hashes into tree.cache, when both are here and they are this
+/// replica's trees. Ok(None) when there is nothing to fold. A file is removed only after the
+/// cache has been read back and the file matches it. Ok holds the cache now on disk.
+fn migrate_hash_files(r: &Replica) -> Result<Option<(SubtreeCache, SubtreeCache)>, String> {
+    let _g = TREE_WRITE.lock().unwrap();
+    let data_path = r.dir.join("data.hashes");
+    let sealed_path = r.dir.join("sealed.hashes");
+    let have_data = data_path.exists();
+    let have_sealed = sealed_path.exists();
+    if !have_data && !have_sealed {
+        return Ok(None);
+    }
+    if let Some((data, sealed)) = read_valid_cache(r) {
+        remove_if_same(&data_path, &data, r.root)?;
+        remove_if_same(&sealed_path, &sealed, r.replica_root)?;
+        return Ok(Some((data, sealed)));
+    }
+    if !have_data || !have_sealed {
+        return Err("only one of data.hashes and sealed.hashes is here".into());
+    }
+    let (data, data_root) = cache_from_hash_file(&data_path, r.leaves)?;
+    let (sealed, sealed_root) = cache_from_hash_file(&sealed_path, r.leaves)?;
+    if data_root != r.root || sealed_root != r.replica_root {
+        return Err("the leaf hash files don't make this replica's roots".into());
+    }
+    let bytes = encode_cache(&data, &sealed)?;
+    commit_cache(&r.dir, &bytes)?;
+    let (data2, sealed2) =
+        decode_cache(&std::fs::read(r.dir.join(TREE_CACHE)).map_err(|e| e.to_string())?)?;
+    if data2 != data
+        || sealed2 != sealed
+        || data2.root().map_err(|e| e.to_string())? != r.root
+        || sealed2.root().map_err(|e| e.to_string())? != r.replica_root
+    {
+        return Err("tree.cache didn't read back".into());
+    }
+    // Both files made the cache, and the cache read back as those roots. Only now do they go.
+    let old = data_path.metadata().map(|m| m.len()).unwrap_or(0)
+        + sealed_path.metadata().map(|m| m.len()).unwrap_or(0);
+    std::fs::remove_file(&data_path).map_err(|e| format!("{}: {e}", data_path.display()))?;
+    std::fs::remove_file(&sealed_path).map_err(|e| format!("{}: {e}", sealed_path.display()))?;
+    eprintln!(
+        "arc: leaf hashes of {} folded into tree.cache ({old} bytes -> {} bytes)",
+        hex::encode(&r.segment[..8]),
+        bytes.len()
+    );
+    Ok(Some((data2, sealed2)))
+}
+
+/// The old files, when they really are this replica's trees (a cache that couldn't be written).
+fn full_hashes_matching(r: &Replica) -> Option<(Vec<Hash>, Vec<Hash>)> {
+    let data = hashes(&r.dir.join("data.hashes")).ok()?;
+    let sealed = hashes(&r.dir.join("sealed.hashes")).ok()?;
+    if data.len() as u64 != r.leaves || sealed.len() as u64 != r.leaves {
+        return None;
+    }
+    if merkle::root(&data).ok()? != r.root || merkle::root(&sealed).ok()? != r.replica_root {
+        return None;
+    }
+    Some((sealed, data))
+}
+
+enum Trees {
+    /// Subtree roots of the sealed leaves, then of the data leaves.
+    Cache(SubtreeCache, SubtreeCache),
+    /// Every leaf hash, sealed then data: the files, used only when the cache couldn't be written.
+    Full(Vec<Hash>, Vec<Hash>),
+}
+
+/// The segment id a catalog entry for these heights would carry (the mask of every leaf).
 /// The segment id a catalog entry for these heights would carry (the mask of every leaf).
 pub fn segment_id(net: &Net, chain: &str, family: u8, first: u64, last: u64, bytes: u64, root: Hash) -> Hash {
     arcade_arc::block::CatalogEntry { chain: chain.to_string(), family, first, last, bytes, manifest: [0; 32], root, poster: [0; 32], sig: [0; 64] }
@@ -398,25 +707,198 @@ impl Replica {
     }
 
     /// Leaves `picks` opened: each sealed leaf with its path to the replica root, and its data
-    /// with its path to the catalog root.
+    /// with its path to the catalog root. The same bytes as reading both full hash files.
     pub fn open(&self, owner: &[u8; 32], picks: &[u64]) -> Result<Vec<Opened>, String> {
-        let sh = hashes(&self.dir.join("sealed.hashes"))?;
-        let dh = hashes(&self.dir.join("data.hashes"))?;
         let f = std::fs::File::open(self.dir.join("sealed.bin")).map_err(|e| e.to_string())?;
-        picks
-            .iter()
-            .map(|&i| {
-                let mut sealed = [0u8; SEALED_LEAF];
-                read_exact_at(&f, &mut sealed, i * SEALED_LEAF as u64).map_err(|e| e.to_string())?;
-                let data = sloth::unseal_leaf(owner, &self.mask, i, &sealed).map_err(|e| format!("leaf {i} doesn't unseal: {e:?}"))?;
-                Ok(Opened {
-                    sealed,
-                    sealed_path: merkle::path(&sh, i).map_err(|e| e.to_string())?,
-                    data,
-                    data_path: merkle::path(&dh, i).map_err(|e| e.to_string())?,
+        match self.trees(owner)? {
+            Trees::Full(sh, dh) => picks
+                .iter()
+                .map(|&i| {
+                    let mut sealed = [0u8; SEALED_LEAF];
+                    read_exact_at(&f, &mut sealed, i * SEALED_LEAF as u64)
+                        .map_err(|e| e.to_string())?;
+                    let data = sloth::unseal_leaf(owner, &self.mask, i, &sealed)
+                        .map_err(|e| format!("leaf {i} doesn't unseal: {e:?}"))?;
+                    Ok(Opened {
+                        sealed,
+                        sealed_path: merkle::path(&sh, i).map_err(|e| e.to_string())?,
+                        data,
+                        data_path: merkle::path(&dh, i).map_err(|e| e.to_string())?,
+                    })
                 })
-            })
-            .collect()
+                .collect(),
+            Trees::Cache(sealed_tree, data_tree) => {
+                let mut sealed_chunks = std::collections::HashMap::<usize, Vec<Hash>>::new();
+                let mut data_chunks = std::collections::HashMap::<usize, Vec<Hash>>::new();
+                let mut out = Vec::with_capacity(picks.len());
+                for &i in picks {
+                    let (ci, start, len) = data_tree.chunk(i).map_err(|e| e.to_string())?;
+                    if !data_chunks.contains_key(&ci) {
+                        let (dh, sh) = self.leaf_hashes(owner, &f, start, len as u64)?;
+                        data_chunks.insert(ci, dh);
+                        sealed_chunks.insert(ci, sh);
+                    }
+                    let mut sealed = [0u8; SEALED_LEAF];
+                    read_exact_at(&f, &mut sealed, i * SEALED_LEAF as u64)
+                        .map_err(|e| e.to_string())?;
+                    let data = sloth::unseal_leaf(owner, &self.mask, i, &sealed)
+                        .map_err(|e| format!("leaf {i} doesn't unseal: {e:?}"))?;
+                    out.push(Opened {
+                        sealed,
+                        sealed_path: sealed_tree
+                            .path(i, &sealed_chunks[&ci])
+                            .map_err(|e| e.to_string())?,
+                        data,
+                        data_path: data_tree
+                            .path(i, &data_chunks[&ci])
+                            .map_err(|e| e.to_string())?,
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// One page of data-leaf hashes, the bytes a fraud-check "h" answer carries.
+    pub(crate) fn data_hash_page(
+        &self,
+        owner: &[u8; 32],
+        first: u64,
+        count: u64,
+    ) -> Result<Vec<u8>, String> {
+        if count == 0 || first.checked_add(count).is_none_or(|end| end > self.leaves) {
+            return Err("those leaves aren't in this segment".into());
+        }
+        match self.trees(owner)? {
+            Trees::Full(_, dh) => Ok(dh[first as usize..(first + count) as usize]
+                .iter()
+                .flatten()
+                .copied()
+                .collect()),
+            Trees::Cache(_, _) => {
+                let f =
+                    std::fs::File::open(self.dir.join("sealed.bin")).map_err(|e| e.to_string())?;
+                let (dh, _) = self.leaf_hashes(owner, &f, first, count)?;
+                Ok(dh.into_iter().flatten().collect())
+            }
+        }
+    }
+
+    /// The path beside a run of data leaves, the path a fraud-check "r" answer and a reveal answer carry.
+    pub(crate) fn data_run_path(
+        &self,
+        owner: &[u8; 32],
+        first: u64,
+        count: u64,
+    ) -> Result<Vec<Hash>, String> {
+        match self.trees(owner)? {
+            Trees::Full(_, dh) => merkle::run_path(&dh, first, count).map_err(|e| e.to_string()),
+            Trees::Cache(_, data_tree) => {
+                let f =
+                    std::fs::File::open(self.dir.join("sealed.bin")).map_err(|e| e.to_string())?;
+                let ranges = data_tree
+                    .chunks_covering(first, count)
+                    .map_err(|e| e.to_string())?;
+                let mut owned = Vec::with_capacity(ranges.len());
+                for (start, len) in ranges {
+                    let (dh, _) = self.leaf_hashes(owner, &f, start, len as u64)?;
+                    owned.push((start, dh));
+                }
+                let parts: Vec<(u64, &[Hash])> =
+                    owned.iter().map(|(s, h)| (*s, h.as_slice())).collect();
+                data_tree
+                    .run_path(first, count, &parts)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// The trees an opening uses. Old hash files are converted first; a file that doesn't check
+    /// out stays on disk, and the trees are rebuilt from sealed.bin.
+    fn trees(&self, owner: &[u8; 32]) -> Result<Trees, String> {
+        if self.dir.join("data.hashes").exists() || self.dir.join("sealed.hashes").exists() {
+            match migrate_hash_files(self) {
+                Ok(Some((data, sealed))) => return Ok(Trees::Cache(sealed, data)),
+                Ok(None) => {}
+                Err(e) => {
+                    if let Some((sealed, data)) = full_hashes_matching(self) {
+                        eprintln!("arc: tree.cache for {} was not written ({e}); openings use the leaf hash files", hex::encode(&self.segment[..8]));
+                        return Ok(Trees::Full(sealed, data));
+                    }
+                    eprintln!("arc: leaf hashes of {} were not converted ({e}); rebuilding from the sealed copy and leaving the files", hex::encode(&self.segment[..8]));
+                }
+            }
+        }
+        if let Some((data, sealed)) = read_valid_cache(self) {
+            return Ok(Trees::Cache(sealed, data));
+        }
+        let (data, sealed) = self.rebuild_cache(owner)?;
+        let bytes = encode_cache(&data, &sealed)?;
+        {
+            let _g = TREE_WRITE.lock().unwrap();
+            if let Some((data, sealed)) = read_valid_cache(self) {
+                return Ok(Trees::Cache(sealed, data));
+            }
+            commit_cache(&self.dir, &bytes)?;
+        }
+        let (data2, sealed2) =
+            decode_cache(&std::fs::read(self.dir.join(TREE_CACHE)).map_err(|e| e.to_string())?)?;
+        if data2 != data || sealed2 != sealed {
+            return Err("tree.cache didn't read back".into());
+        }
+        Ok(Trees::Cache(sealed2, data2))
+    }
+
+    /// Leaf hashes of `[first, first + count)` from sealed.bin: data leaves (one unsealing each), then sealed leaves.
+    fn leaf_hashes(
+        &self,
+        owner: &[u8; 32],
+        f: &std::fs::File,
+        first: u64,
+        count: u64,
+    ) -> Result<(Vec<Hash>, Vec<Hash>), String> {
+        let bytes = count
+            .checked_mul(SEALED_LEAF as u64)
+            .ok_or("too many leaves")? as usize;
+        let mut buf = vec![0u8; bytes];
+        read_exact_at(f, &mut buf, first * SEALED_LEAF as u64).map_err(|e| e.to_string())?;
+        let mut data_h = Vec::with_capacity(count as usize);
+        let mut sealed_h = Vec::with_capacity(count as usize);
+        for (k, s) in buf.chunks_exact(SEALED_LEAF).enumerate() {
+            let s: &[u8; SEALED_LEAF] = s.try_into().unwrap();
+            let i = first + k as u64;
+            let data = sloth::unseal_leaf(owner, &self.mask, i, s)
+                .map_err(|e| format!("leaf {i} doesn't unseal: {e:?}"))?;
+            data_h.push(merkle::leaf_hash(&data));
+            sealed_h.push(merkle::leaf_hash(s));
+        }
+        Ok((data_h, sealed_h))
+    }
+
+    /// Both caches from sealed.bin, checked against the roots this replica was registered with.
+    fn rebuild_cache(&self, owner: &[u8; 32]) -> Result<(SubtreeCache, SubtreeCache), String> {
+        let f = std::fs::File::open(self.dir.join("sealed.bin")).map_err(|e| e.to_string())?;
+        let mut data = TreePass::new(self.leaves)?;
+        let mut sealed = TreePass::new(self.leaves)?;
+        const BATCH: u64 = 256;
+        let mut i = 0u64;
+        while i < self.leaves {
+            let n = (self.leaves - i).min(BATCH);
+            let (dh, sh) = self.leaf_hashes(owner, &f, i, n)?;
+            for h in dh {
+                data.push(h)?;
+            }
+            for h in sh {
+                sealed.push(h)?;
+            }
+            i += n;
+        }
+        let (root, data_c) = data.finish()?;
+        let (replica_root, sealed_c) = sealed.finish()?;
+        if root != self.root || replica_root != self.replica_root {
+            return Err("the sealed copy doesn't make this replica's roots".into());
+        }
+        Ok((data_c, sealed_c))
     }
 }
 
@@ -781,40 +1263,40 @@ impl Open {
         finish_move(arc, &self.dir, &r, rename)
     }
 
-    /// The table on the end, sealed.bin cut to its leaves, both hash files written: (bytes, leaves, root, replica
+    /// The table on the end, sealed.bin cut to its leaves, tree.cache written: (bytes, leaves, root, replica
     /// root). Every file it opens is closed (and on disk) when it returns.
     fn cut(&self, owner: &[u8; 32], last: u64) -> Result<(u64, u64, Hash, Hash), String> {
         let heights = last - self.first + 1;
         let table = std::fs::read(self.dir.join("offsets.bin")).map_err(|e| e.to_string())?;
-        let table = table.get(..(heights * 8) as usize).ok_or("the offsets are short")?.to_vec();
+        let table = table
+            .get(..(heights * 8) as usize)
+            .ok_or("the offsets are short")?
+            .to_vec();
         self.seal_on(owner, self.bytes, &table)?;
         let bytes = self.bytes + heights * 8;
         let leaves = bytes.div_ceil(DATA_LEAF as u64);
         let f = self.file()?;
-        f.set_len(leaves * SEALED_LEAF as u64).map_err(|e| e.to_string())?;
-        let mut data_tree = RootBuilder::new();
-        let mut sealed_tree = RootBuilder::new();
+        f.set_len(leaves * SEALED_LEAF as u64)
+            .map_err(|e| e.to_string())?;
         let io = |e: std::io::Error| e.to_string();
-        let mut dh = std::io::BufWriter::new(std::fs::File::create(self.dir.join("data.hashes")).map_err(io)?);
-        let mut sh = std::io::BufWriter::new(std::fs::File::create(self.dir.join("sealed.hashes")).map_err(io)?);
-        use std::io::Write;
+        let mut data_tree = TreePass::new(leaves)?;
+        let mut sealed_tree = TreePass::new(leaves)?;
         let mut s = [0u8; SEALED_LEAF];
         for i in 0..leaves {
             read_exact_at(&f, &mut s, i * SEALED_LEAF as u64).map_err(io)?;
-            let d = merkle::leaf_hash(&sloth::unseal_leaf(owner, &self.mask, i, &s).map_err(|e| format!("leaf {i} doesn't unseal: {e:?}"))?);
-            let h = merkle::leaf_hash(&s);
-            data_tree.push_hash(d);
-            sealed_tree.push_hash(h);
-            dh.write_all(&d).map_err(io)?;
-            sh.write_all(&h).map_err(io)?;
+            let d = merkle::leaf_hash(
+                &sloth::unseal_leaf(owner, &self.mask, i, &s)
+                    .map_err(|e| format!("leaf {i} doesn't unseal: {e:?}"))?,
+            );
+            data_tree.push(d)?;
+            sealed_tree.push(merkle::leaf_hash(&s))?;
         }
-        // Closed here, each on disk first: Windows won't move the folder while any of them is open.
-        dh.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(io)?;
-        sh.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(io)?;
+        // Closed here, on disk first: Windows won't move the folder while a file inside is open.
         f.sync_all().map_err(io)?;
         drop(f);
-        let root = data_tree.finish().map_err(|e| e.to_string())?;
-        let replica_root = sealed_tree.finish().map_err(|e| e.to_string())?;
+        let (root, data_cache) = data_tree.finish()?;
+        let (replica_root, sealed_cache) = sealed_tree.finish()?;
+        commit_cache(&self.dir, &encode_cache(&data_cache, &sealed_cache)?)?;
         Ok((bytes, leaves, root, replica_root))
     }
 }
@@ -1143,6 +1625,219 @@ mod tests {
         });
         let r = o.close_at(&arc, &net, &owner, &mut fs_rename).unwrap();
         t.join().unwrap();
+        assert_replica_reads_back(&r, &owner, &blocks);
+        std::fs::remove_dir_all(&arc).unwrap();
+    }
+
+    /// An old segment: sealed.bin plus both full hash files, roots taken from those files.
+    fn old_layout(
+        leaves: u64,
+    ) -> (
+        PathBuf,
+        [u8; 32],
+        Replica,
+        Vec<[u8; DATA_LEAF]>,
+        Vec<Hash>,
+        Vec<Hash>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("arcseal-old-{leaves}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let owner = [7u8; 32];
+        let segment = [9u8; 32];
+        let data: Vec<[u8; DATA_LEAF]> = (0..leaves)
+            .map(|i| {
+                let mut l = [0u8; DATA_LEAF];
+                l[..8].copy_from_slice(&i.to_le_bytes());
+                l[8] = (i % 251) as u8;
+                l
+            })
+            .collect();
+        let sealed: Vec<[u8; SEALED_LEAF]> = data
+            .iter()
+            .enumerate()
+            .map(|(i, d)| sloth::seal_leaf(&owner, &segment, i as u64, d))
+            .collect();
+        std::fs::write(dir.join("sealed.bin"), sealed.concat()).unwrap();
+        let dh: Vec<Hash> = data.iter().map(|d| merkle::leaf_hash(d)).collect();
+        let sh: Vec<Hash> = sealed.iter().map(|s| merkle::leaf_hash(s)).collect();
+        std::fs::write(dir.join("data.hashes"), dh.concat()).unwrap();
+        std::fs::write(dir.join("sealed.hashes"), sh.concat()).unwrap();
+        let r = Replica {
+            chain: "peptest".into(),
+            family: 0,
+            first: 0,
+            last: 9,
+            bytes: leaves * DATA_LEAF as u64,
+            leaves,
+            segment,
+            root: merkle::root(&dh).unwrap(),
+            replica_root: merkle::root(&sh).unwrap(),
+            mask: segment,
+            dir: dir.clone(),
+        };
+        (dir, owner, r, data, dh, sh)
+    }
+
+    /// Openings, fraud-check pages and run paths from the cache equal the full hash files, and the
+    /// files go only once the cache has been read back.
+    #[test]
+    fn compact_openings_match_the_full_hash_files() {
+        let leaves = 2_100u64;
+        let (dir, owner, r, data, dh, sh) = old_layout(leaves);
+        let picks = [0u64, 1, 1023, 1024, 1025, leaves - 1];
+        let expect_paths: Vec<(Vec<Hash>, Vec<Hash>)> = picks
+            .iter()
+            .map(|&i| (merkle::path(&sh, i).unwrap(), merkle::path(&dh, i).unwrap()))
+            .collect();
+        let page_at = [(0u64, 1_900u64), (1_000, 400), (2_000, 100)];
+        let expect_pages: Vec<Vec<u8>> = page_at
+            .iter()
+            .map(|&(f, n)| {
+                dh[f as usize..(f + n) as usize]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect()
+            })
+            .collect();
+        let runs = [(0u64, 1u64), (1_000, 50), (1_020, 500), (leaves - 10, 10)];
+        let expect_runs: Vec<Vec<Hash>> = runs
+            .iter()
+            .map(|&(f, n)| merkle::run_path(&dh, f, n).unwrap())
+            .collect();
+        // A cache that isn't this replica is ignored, and the good files replace it.
+        std::fs::write(dir.join("tree.cache"), b"not a cache").unwrap();
+        let opened = r.open(&owner, &picks).unwrap();
+        assert!(
+            !dir.join("data.hashes").exists() && !dir.join("sealed.hashes").exists(),
+            "the hash files go after the cache checks out"
+        );
+        assert!(dir.join("tree.cache").exists());
+        for ((o, i), (sp, dp)) in opened.iter().zip(picks).zip(&expect_paths) {
+            assert_eq!(o.data, data[i as usize]);
+            assert_eq!(&o.sealed_path, sp);
+            assert_eq!(&o.data_path, dp);
+            assert!(merkle::verify(
+                &r.replica_root,
+                leaves,
+                i,
+                &merkle::leaf_hash(&o.sealed),
+                &o.sealed_path
+            ));
+            assert!(merkle::verify(
+                &r.root,
+                leaves,
+                i,
+                &merkle::leaf_hash(&o.data),
+                &o.data_path
+            ));
+        }
+        for ((f, n), expect) in page_at.iter().zip(&expect_pages) {
+            assert_eq!(
+                &r.data_hash_page(&owner, *f, *n).unwrap(),
+                expect,
+                "hash page {f}+{n}"
+            );
+        }
+        for ((f, n), expect) in runs.iter().zip(&expect_runs) {
+            assert_eq!(
+                &r.data_run_path(&owner, *f, *n).unwrap(),
+                expect,
+                "run {f}+{n}"
+            );
+        }
+        // Timed on the cache alone: the hash files are already gone.
+        let one = std::time::Instant::now();
+        r.open(&owner, &[1024]).unwrap();
+        let one = one.elapsed();
+        let spread: Vec<u64> = (0..16).map(|k| k * leaves / 16).collect();
+        let many = std::time::Instant::now();
+        r.open(&owner, &spread).unwrap();
+        let many = many.elapsed();
+        let page = std::time::Instant::now();
+        r.data_hash_page(&owner, 0, 1_900).unwrap();
+        let page = page.elapsed();
+        let hash_bytes = leaves * 32 * 2;
+        let cache_bytes = std::fs::metadata(dir.join("tree.cache")).unwrap().len();
+        assert!(
+            cache_bytes * 10 < hash_bytes,
+            "cache {cache_bytes} is not smaller than the hash files {hash_bytes}"
+        );
+        assert!(
+            one.as_secs() < 2 && many.as_secs() < 5,
+            "an opening has to be well inside the 20-block answer window"
+        );
+        let full_leaves = (16u64 * 1024 * 1024).div_ceil(DATA_LEAF as u64);
+        let full: Vec<Hash> = (0..full_leaves)
+            .map(|i| merkle::leaf_hash(&i.to_le_bytes()))
+            .collect();
+        let full_cache = merkle::SubtreeCache::from_hashes(&full, merkle::SUBTREE_BLOCK).unwrap();
+        let full_bytes = encode_cache(&full_cache, &full_cache).unwrap().len();
+        eprintln!(
+            "sample segment: {leaves} leaves, hash files {hash_bytes} bytes, tree.cache {cache_bytes} bytes, one opening {one:?}, 16 openings {many:?}, 1900-hash page {page:?}"
+        );
+        eprintln!(
+            "16 MiB segment: {full_leaves} leaves, hash files {} bytes, tree.cache {full_bytes} bytes",
+            full_leaves * 64
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A hash file that isn't this replica's tree is not removed, and openings still match the sealed copy.
+    #[test]
+    fn a_hash_file_that_does_not_match_is_left_in_place() {
+        let (dir, owner, r, data, dh, sh) = old_layout(48);
+        let mut bad = std::fs::read(dir.join("data.hashes")).unwrap();
+        bad[0] ^= 0xff;
+        std::fs::write(dir.join("data.hashes"), &bad).unwrap();
+        let mut bad_s = std::fs::read(dir.join("sealed.hashes")).unwrap();
+        bad_s[10] ^= 0xff;
+        std::fs::write(dir.join("sealed.hashes"), &bad_s).unwrap();
+        let opened = r.open(&owner, &[0, 47]).unwrap();
+        assert!(
+            dir.join("data.hashes").exists() && dir.join("sealed.hashes").exists(),
+            "unverified hash files stay"
+        );
+        assert!(
+            dir.join("tree.cache").exists(),
+            "the sealed copy still produced a cache"
+        );
+        for (o, i) in opened.iter().zip([0u64, 47]) {
+            assert_eq!(o.data, data[i as usize]);
+            assert_eq!(o.data_path, merkle::path(&dh, i).unwrap());
+            assert_eq!(o.sealed_path, merkle::path(&sh, i).unwrap());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Closing a segment writes the cache and no hash files, and the openings prove against both roots.
+    #[test]
+    fn closing_writes_the_subtree_cache_and_not_the_hash_files() {
+        let arc = arc_tmp("cache");
+        let owner = [7u8; 32];
+        let net = arcade_arc::params::TESTNET;
+        let (o, blocks) = an_open_segment(&arc, &owner);
+        let r = o.close_at(&arc, &net, &owner, &mut fs_rename).unwrap();
+        assert!(r.dir.join("tree.cache").exists());
+        assert!(!r.dir.join("data.hashes").exists() && !r.dir.join("sealed.hashes").exists());
+        let opened = r.open(&owner, &[0, r.leaves - 1]).unwrap();
+        for (o, i) in opened.iter().zip([0u64, r.leaves - 1]) {
+            assert!(merkle::verify(
+                &r.replica_root,
+                r.leaves,
+                i,
+                &merkle::leaf_hash(&o.sealed),
+                &o.sealed_path
+            ));
+            assert!(merkle::verify(
+                &r.root,
+                r.leaves,
+                i,
+                &merkle::leaf_hash(&o.data),
+                &o.data_path
+            ));
+        }
         assert_replica_reads_back(&r, &owner, &blocks);
         std::fs::remove_dir_all(&arc).unwrap();
     }

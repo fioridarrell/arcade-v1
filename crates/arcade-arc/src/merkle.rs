@@ -16,6 +16,8 @@ pub enum MerkleError {
     Empty,
     #[error("leaf {index} is outside a tree of {leaves} leaves")]
     OutOfRange { index: u64, leaves: u64 },
+    #[error("recomputed leaves don't match the stored subtree")]
+    Mismatch,
 }
 
 pub fn leaf_hash(leaf: &[u8]) -> Hash {
@@ -198,6 +200,301 @@ pub fn verify_run(root: &Hash, leaves: u64, first: u64, run: &[Hash], path: &[Ha
     path.next().is_none() && top.as_ref() == Some(root)
 }
 
+/// How many leaves share one stored subtree root. A proof recomputes one such chunk from the
+/// sealed leaves and takes every other sibling from the stored roots. 1,024 leaves is 128 KiB
+/// of sealed bytes: small to recompute, and a 16 MiB segment then keeps about 130 roots.
+pub const SUBTREE_BLOCK: u64 = 1024;
+
+/// The RFC 6962 subtrees of at most `block` leaves, left to right. Their roots are everything
+/// a later proof needs besides the chunk it recomputes: larger siblings are these roots hashed
+/// together again, and the splits are the same ones [`root`] uses, so the paths match.
+pub fn subtree_ranges(leaves: u64, block: u64) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    if leaves == 0 || block == 0 {
+        return out;
+    }
+    fn walk(out: &mut Vec<(u64, u32)>, start: u64, n: u64, block: u64) {
+        if n <= block {
+            out.push((start, n as u32));
+            return;
+        }
+        let k = split(n);
+        walk(out, start, k, block);
+        walk(out, start + k, n - k, block);
+    }
+    walk(&mut out, 0, leaves, block);
+    out
+}
+
+/// The roots of [`subtree_ranges`]: one hash per chunk, in leaf order, instead of one hash per leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtreeCache {
+    pub leaves: u64,
+    pub block: u64,
+    pub ranges: Vec<(u64, u32)>,
+    pub roots: Vec<Hash>,
+}
+
+impl SubtreeCache {
+    pub fn from_hashes(hashes: &[Hash], block: u64) -> Result<Self, MerkleError> {
+        let mut b = SubtreeBuilder::new(hashes.len() as u64, block)?;
+        for h in hashes {
+            b.push_hash(*h)?;
+        }
+        b.finish()
+    }
+
+    /// The chunk that holds leaf `index`: its place in [`Self::ranges`], then `(start, len)`.
+    pub fn chunk(&self, index: u64) -> Result<(usize, u64, u32), MerkleError> {
+        if self.leaves == 0 {
+            return Err(MerkleError::Empty);
+        }
+        if index >= self.leaves {
+            return Err(MerkleError::OutOfRange {
+                index,
+                leaves: self.leaves,
+            });
+        }
+        let i = self
+            .ranges
+            .partition_point(|&(s, _)| s <= index)
+            .checked_sub(1)
+            .ok_or(MerkleError::OutOfRange {
+                index,
+                leaves: self.leaves,
+            })?;
+        let (start, len) = self.ranges[i];
+        if index >= start + len as u64 {
+            return Err(MerkleError::OutOfRange {
+                index,
+                leaves: self.leaves,
+            });
+        }
+        Ok((i, start, len))
+    }
+
+    /// The chunks that overlap leaves `[first, first + count)`.
+    pub fn chunks_covering(&self, first: u64, count: u64) -> Result<Vec<(u64, u32)>, MerkleError> {
+        let end = self.range_end(first, count)?;
+        Ok(self
+            .ranges
+            .iter()
+            .copied()
+            .filter(|&(s, n)| s < end && s + n as u64 > first)
+            .collect())
+    }
+
+    pub fn root(&self) -> Result<Hash, MerkleError> {
+        if self.roots.is_empty() {
+            return Err(MerkleError::Empty);
+        }
+        self.root_covering(0, self.leaves, &[])
+    }
+
+    /// The path from leaf `index`, given the leaf hashes of the one chunk that holds it.
+    /// Same bytes as [`path`] over the whole tree.
+    pub fn path(&self, index: u64, chunk_hashes: &[Hash]) -> Result<Vec<Hash>, MerkleError> {
+        let (ci, start, len) = self.chunk(index)?;
+        self.chunk_ok(ci, chunk_hashes, len)?;
+        let mut out = Vec::new();
+        self.path_rec(0, self.leaves, index, &[(start, chunk_hashes)], &mut out)?;
+        Ok(out)
+    }
+
+    /// The run path from leaf `first` for `count` leaves. `parts` is `(chunk start, that chunk's
+    /// leaf hashes)` for every chunk overlapping the run, in order. Same bytes as [`run_path`].
+    pub fn run_path(
+        &self,
+        first: u64,
+        count: u64,
+        parts: &[(u64, &[Hash])],
+    ) -> Result<Vec<Hash>, MerkleError> {
+        let end = self.range_end(first, count)?;
+        let need = self.chunks_covering(first, count)?;
+        if parts.len() != need.len() {
+            return Err(MerkleError::Mismatch);
+        }
+        for (i, &(start, hashes)) in parts.iter().enumerate() {
+            let (s, len) = need[i];
+            let ci = self
+                .range_index(s, len as u64)
+                .ok_or(MerkleError::Mismatch)?;
+            if start != s {
+                return Err(MerkleError::Mismatch);
+            }
+            self.chunk_ok(ci, hashes, len)?;
+        }
+        let mut out = Vec::new();
+        self.run_rec(0, self.leaves, first, end, parts, &mut out)?;
+        Ok(out)
+    }
+
+    fn range_end(&self, first: u64, count: u64) -> Result<u64, MerkleError> {
+        if self.leaves == 0 || count == 0 {
+            return Err(MerkleError::Empty);
+        }
+        first
+            .checked_add(count)
+            .filter(|&e| e <= self.leaves)
+            .ok_or(MerkleError::OutOfRange {
+                index: first.saturating_add(count - 1),
+                leaves: self.leaves,
+            })
+    }
+
+    fn chunk_ok(&self, ci: usize, hashes: &[Hash], len: u32) -> Result<(), MerkleError> {
+        if hashes.len() as u64 != len as u64 || root(hashes)? != self.roots[ci] {
+            return Err(MerkleError::Mismatch);
+        }
+        Ok(())
+    }
+
+    fn range_index(&self, start: u64, n: u64) -> Option<usize> {
+        let i = self.ranges.partition_point(|&(s, _)| s < start);
+        self.ranges
+            .get(i)
+            .filter(|&&(s, len)| s == start && len as u64 == n)
+            .map(|_| i)
+    }
+
+    /// Root of leaves `[start, start + n)`. A stored chunk answers at once; a piece inside a
+    /// recomputed chunk is hashed from those leaves; anything larger is the two halves.
+    fn root_covering(
+        &self,
+        start: u64,
+        n: u64,
+        parts: &[(u64, &[Hash])],
+    ) -> Result<Hash, MerkleError> {
+        if let Some(i) = self.range_index(start, n) {
+            return Ok(self.roots[i]);
+        }
+        if let Some((ps, hashes)) = parts
+            .iter()
+            .find(|(ps, h)| start >= *ps && start + n <= *ps + h.len() as u64)
+        {
+            let off = (start - ps) as usize;
+            return root(&hashes[off..off + n as usize]);
+        }
+        if n <= 1 {
+            return Err(MerkleError::Mismatch);
+        }
+        let k = split(n);
+        Ok(node_hash(
+            &self.root_covering(start, k, parts)?,
+            &self.root_covering(start + k, n - k, parts)?,
+        ))
+    }
+
+    fn path_rec(
+        &self,
+        start: u64,
+        n: u64,
+        index: u64,
+        parts: &[(u64, &[Hash])],
+        out: &mut Vec<Hash>,
+    ) -> Result<(), MerkleError> {
+        if n <= 1 {
+            return Ok(());
+        }
+        let k = split(n);
+        if index < start + k {
+            self.path_rec(start, k, index, parts, out)?;
+            out.push(self.root_covering(start + k, n - k, parts)?);
+        } else {
+            self.path_rec(start + k, n - k, index, parts, out)?;
+            out.push(self.root_covering(start, k, parts)?);
+        }
+        Ok(())
+    }
+
+    fn run_rec(
+        &self,
+        start: u64,
+        n: u64,
+        from: u64,
+        to: u64,
+        parts: &[(u64, &[Hash])],
+        out: &mut Vec<Hash>,
+    ) -> Result<(), MerkleError> {
+        if n <= 1 {
+            return Ok(());
+        }
+        let k = split(n);
+        let mid = start + k;
+        if to <= mid {
+            self.run_rec(start, k, from, to, parts, out)?;
+            out.push(self.root_covering(mid, n - k, parts)?);
+        } else if from >= mid {
+            out.push(self.root_covering(start, k, parts)?);
+            self.run_rec(mid, n - k, from, to, parts, out)?;
+        } else {
+            self.run_rec(start, k, from, mid, parts, out)?;
+            self.run_rec(mid, n - k, mid, to, parts, out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Fills a [`SubtreeCache`] from leaf hashes in order, one chunk at a time.
+pub struct SubtreeBuilder {
+    leaves: u64,
+    ranges: Vec<(u64, u32)>,
+    at: usize,
+    filled: u64,
+    chunk: RootBuilder,
+    roots: Vec<Hash>,
+    block: u64,
+}
+
+impl SubtreeBuilder {
+    pub fn new(leaves: u64, block: u64) -> Result<Self, MerkleError> {
+        if leaves == 0 || block == 0 {
+            return Err(MerkleError::Empty);
+        }
+        Ok(Self {
+            leaves,
+            ranges: subtree_ranges(leaves, block),
+            at: 0,
+            filled: 0,
+            chunk: RootBuilder::new(),
+            roots: Vec::new(),
+            block,
+        })
+    }
+
+    /// The chunk root, when this hash finished one.
+    pub fn push_hash(&mut self, hash: Hash) -> Result<Option<Hash>, MerkleError> {
+        let (_, len) = *self.ranges.get(self.at).ok_or(MerkleError::OutOfRange {
+            index: self.filled,
+            leaves: self.leaves,
+        })?;
+        self.chunk.push_hash(hash);
+        self.filled += 1;
+        if self.chunk.leaves() == len as u64 {
+            let root = std::mem::take(&mut self.chunk).finish()?;
+            self.roots.push(root);
+            self.at += 1;
+            return Ok(Some(root));
+        }
+        Ok(None)
+    }
+
+    pub fn finish(self) -> Result<SubtreeCache, MerkleError> {
+        if self.at != self.ranges.len() || self.chunk.leaves() != 0 {
+            return Err(MerkleError::OutOfRange {
+                index: self.filled,
+                leaves: self.leaves,
+            });
+        }
+        Ok(SubtreeCache {
+            leaves: self.filled,
+            block: self.block,
+            ranges: self.ranges,
+            roots: self.roots,
+        })
+    }
+}
+
 /// The root of a subtree of `n` leaves that holds all of `run` from its leaf `first` on.
 fn run_root(n: u64, first: u64, run: &[Hash], path: &mut std::slice::Iter<Hash>) -> Option<Hash> {
     if n == 1 {
@@ -341,5 +638,118 @@ mod tests {
         joined.extend_from_slice(&hs[0]);
         joined.extend_from_slice(&hs[1]);
         assert_ne!(root(&hs).unwrap(), leaf_hash(&joined));
+    }
+
+    fn chunk_hashes<'a>(c: &SubtreeCache, hs: &'a [Hash], index: u64) -> &'a [Hash] {
+        let (_, start, len) = c.chunk(index).unwrap();
+        &hs[start as usize..(start + len as u64) as usize]
+    }
+
+    fn covering<'a>(
+        c: &SubtreeCache,
+        hs: &'a [Hash],
+        first: u64,
+        count: u64,
+    ) -> Vec<(u64, &'a [Hash])> {
+        c.chunks_covering(first, count)
+            .unwrap()
+            .into_iter()
+            .map(|(s, n)| (s, &hs[s as usize..(s + n as u64) as usize]))
+            .collect()
+    }
+
+    fn assert_cache_matches(hs: &[Hash], block: u64) {
+        let n = hs.len();
+        let c = SubtreeCache::from_hashes(hs, block).unwrap();
+        assert_eq!(
+            c.root().unwrap(),
+            root(hs).unwrap(),
+            "{n} leaves, block {block}"
+        );
+        let mut covered = 0u64;
+        for (s, len) in &c.ranges {
+            assert_eq!(*s, covered);
+            covered += *len as u64;
+            assert!(*len as u64 <= block);
+        }
+        assert_eq!(covered, n as u64);
+        let step = if n <= 80 {
+            1
+        } else {
+            (block as usize).clamp(64, 1024)
+        };
+        let indexes: Vec<usize> = (0..n).step_by(step).chain([0, n / 2, n - 1]).collect();
+        for i in indexes {
+            assert_eq!(
+                c.path(i as u64, chunk_hashes(&c, hs, i as u64)).unwrap(),
+                path(hs, i as u64).unwrap(),
+                "{n}/{block} leaf {i}"
+            );
+        }
+        let runs: Vec<(usize, usize)> = if n <= 40 {
+            (0..n)
+                .flat_map(|first| (1..=n - first).map(move |count| (first, count)))
+                .collect()
+        } else {
+            vec![
+                (0, 1),
+                (0, n),
+                (n / 2, 1),
+                (n.saturating_sub(3), 3),
+                (block as usize - 1, 2.min(n)),
+                (0, block.min(n as u64) as usize),
+            ]
+        };
+        for (first, count) in runs {
+            if first + count > n || count == 0 {
+                continue;
+            }
+            let parts = covering(&c, hs, first as u64, count as u64);
+            assert_eq!(
+                c.run_path(first as u64, count as u64, &parts).unwrap(),
+                run_path(hs, first as u64, count as u64).unwrap(),
+                "{n}/{block} run {first}+{count}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_subtrees_prove_the_same_leaves_and_runs_as_the_full_tree() {
+        // Small chunks, so several ranges, including sizes that aren't a power of two.
+        for block in [1u64, 2, 3, 8, SUBTREE_BLOCK] {
+            for n in [
+                1usize, 2, 3, 4, 5, 7, 8, 9, 13, 31, 32, 33, 64, 100, 1023, 1024, 1025, 2049, 4097,
+            ] {
+                assert_cache_matches(&hashes(n), block);
+            }
+        }
+        // A full-size segment: the cache root and the paths at the chunk edges match the full tree.
+        let n = (16 * 1024 * 1024u64).div_ceil(127);
+        let hs = hashes(n as usize);
+        let c = SubtreeCache::from_hashes(&hs, SUBTREE_BLOCK).unwrap();
+        assert_eq!(c.root().unwrap(), root(&hs).unwrap());
+        for i in [0u64, 1, 1023, 1024, 1025, n / 2, n - 2, n - 1] {
+            assert_eq!(
+                c.path(i, chunk_hashes(&c, &hs, i)).unwrap(),
+                path(&hs, i).unwrap(),
+                "leaf {i} of {n}"
+            );
+        }
+        for (first, count) in [(0u64, 1), (1020, 20), (n - 500, 500), (1000, 1900)] {
+            let parts = covering(&c, &hs, first, count);
+            assert_eq!(
+                c.run_path(first, count, &parts).unwrap(),
+                run_path(&hs, first, count).unwrap(),
+                "run {first}+{count}"
+            );
+        }
+        assert!(c.path(n, &[]).is_err());
+        assert!(SubtreeBuilder::new(0, SUBTREE_BLOCK).is_err());
+        let mut b = SubtreeBuilder::new(1, SUBTREE_BLOCK).unwrap();
+        b.push_hash(hs[0]).unwrap();
+        assert!(
+            b.push_hash(hs[0]).is_err(),
+            "a hash past the last leaf is refused"
+        );
     }
 }
